@@ -1,0 +1,77 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Test runner
+        working-directory: runner
+        run: cargo test
+
+      - name: Build runner (Release)
+        working-directory: runner
+        run: cargo build --release
+
+      - name: Publish configurator (Single-File)
+        run: |
+          dotnet publish configurator/GameLaunchWithOther.csproj `
+            -c Release `
+            -r win-x64 `
+            --no-self-contained `
+            -p:PublishSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o dist
+
+      - name: Assemble dist and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Copy-Item runner/target/release/runner.exe dist/runner.exe -Force
+          $files = @("GameLaunchWithOther.exe", "runner.exe")
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 "dist/$f").Hash.ToLower()
+            "$hash  $f"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameLaunchWithOther-win-x64
+          path: |
+            dist/GameLaunchWithOther.exe
+            dist/runner.exe
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/GameLaunchWithOther.exe
+            dist/runner.exe
+            dist/SHA256SUMS.txt
