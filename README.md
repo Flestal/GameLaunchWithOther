@@ -1,0 +1,40 @@
+# GameLaunchWithOther
+
+스팀 게임을 실행할 때 보조 프로그램(Borderless Gaming, 선조의 지도, Theoros 등)을 자동으로 함께 켜고, 게임 종료 시 깔끔하게 같이 닫아주는 도구입니다.
+
+- **숨김 런처 (`runner.exe`, Rust)**: 콘솔(`cmd`) 창이 전혀 뜨지 않는 WinExe 네이티브 바이너리(수백 KB, 대기 중 RAM ~1~3MB, CPU 0.00% 커널 대기).
+- **설정기 (`GameLaunchWithOther.exe`, C# WPF)**: 스팀 설치 게임 자동 검색, 보조 프로그램 다중 드래그&드롭(`.exe`, `.lnk` 바로가기 지원), 자체 런처 게임 본게임 프로세스 감시 설정, 스팀 시작 옵션 자동 생성/복사.
+
+> **참고:** 기존 스팀 시작 옵션(`-popupwindow`, `--Xmx16G` 등)은 프로필 JSON에 저장되지 않으며, 설정기에서 입력한 값이 스팀 시작 옵션 문자열의 `%command%` 뒤에만 자동으로 붙어 복사됩니다.
+
+## 폴더 구조
+
+```text
+GameLaunchWithOther/
+├── runner/         # Rust 숨김 런처 소스 (외부 crate 의존성 없음)
+├── configurator/   # C# WPF 설정기 소스 (.NET 9 Windows, 외부 NuGet 없음)
+├── dist/           # 빌드 완료된 실행 폴더 (통째로 원하는 경로에 복사해 사용 가능)
+│   ├── runner.exe
+│   ├── GameLaunchWithOther.exe
+│   └── profiles/   # 게임별 설정 JSON 저장 위치
+└── build.ps1       # 일괄 빌드 & dist 패키징 스크립트
+```
+
+## 사용 방법
+
+1. `dist/` 폴더를 원하는 위치(예: `E:\SteamLibrary\Autorun`)에 통째로 복사하거나 그대로 두고 `GameLaunchWithOther.exe`를 실행합니다.
+2. **1. 연결할 게임**에서 스팀 설치 게임을 선택하거나 이름을 입력합니다.
+3. **2. 동시 실행 프로그램** 영역에 실행할 프로그램(`.exe` 또는 바탕화면 `.lnk` 바로가기)을 여러 개 드래그&드롭합니다.
+4. **3. 게임 실행 방식**에서 워프레임 같은 자체 런처 게임이라면 체크박스를 켜고 본게임 프로세스명(예: `Warframe.x64.exe`)을 지정합니다.
+5. **저장 (Ctrl+S)**을 누른 뒤, **4. 스팀 시작 옵션 생성** 칸에 기존 시작 옵션(필요 시)을 입력하고 **복사** 버튼을 누릅니다.
+6. 스팀 라이브러리 → 게임 우클릭 → **속성 → 일반 → 시작 옵션**에 붙여넣으면 완료됩니다.
+
+```text
+"E:\SteamLibrary\Autorun\runner.exe" "DarkestDungeon" %command% -popupwindow
+```
+
+## 다시 빌드하기
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```

@@ -1,0 +1,550 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
+using GameLaunchWithOther.Models;
+using GameLaunchWithOther.Services;
+using Microsoft.Win32;
+
+namespace GameLaunchWithOther;
+
+public partial class MainWindow : Window
+{
+    private string _baseDir;
+    private bool _isLoadingUi;
+    private bool _profileIdManuallyEdited;
+    private string _currentSteamAppId = string.Empty;
+    private string? _originalProfileId;
+
+    private readonly ObservableCollection<GameProfile> _profiles = new();
+    private readonly ObservableCollection<CompanionApp> _companions = new();
+    private List<SteamGameInfo> _steamGames = new();
+
+    private readonly DispatcherTimer _copyResetTimer;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        _baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        BaseDirTextBox.Text = _baseDir;
+
+        ProfileListBox.ItemsSource = _profiles;
+        CompanionsGrid.ItemsSource = _companions;
+        _companions.CollectionChanged += (_, _) => UpdateEmptyDropHint();
+
+        _copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
+        _copyResetTimer.Tick += (_, _) =>
+        {
+            CopyLaunchOptionButton.Content = "복사";
+            _copyResetTimer.Stop();
+        };
+
+        UpdateRunnerBanner();
+        LoadSteamGames();
+        ReloadProfiles();
+        StartNewProfile();
+    }
+
+    private void UpdateRunnerBanner()
+    {
+        var runnerPath = Path.Combine(_baseDir, "runner.exe");
+        MissingRunnerBanner.Visibility = File.Exists(runnerPath) ? Visibility.Collapsed : Visibility.Visible;
+        UpdateLaunchOptionOutput();
+    }
+
+    private void LoadSteamGames()
+    {
+        _steamGames = SteamGameScanner.ScanInstalledGames();
+        SteamGamesComboBox.ItemsSource = _steamGames;
+        SetStatus(_steamGames.Count > 0
+            ? $"스팀 설치 게임 {_steamGames.Count}개를 불러왔습니다."
+            : "스팀 설치 게임을 찾지 못했습니다. 게임 이름을 직접 입력할 수 있습니다.");
+    }
+
+    private void ReloadProfiles(string? selectProfileId = null)
+    {
+        _isLoadingUi = true;
+        try
+        {
+            _profiles.Clear();
+            foreach (var profile in ProfileStorage.LoadAll(_baseDir))
+            {
+                _profiles.Add(profile);
+            }
+
+            if (!string.IsNullOrWhiteSpace(selectProfileId))
+            {
+                var match = _profiles.FirstOrDefault(p =>
+                    p.ProfileId.Equals(selectProfileId, StringComparison.OrdinalIgnoreCase));
+                if (match != null)
+                {
+                    ProfileListBox.SelectedItem = match;
+                }
+            }
+        }
+        finally
+        {
+            _isLoadingUi = false;
+        }
+    }
+
+    private void StartNewProfile()
+    {
+        _isLoadingUi = true;
+        try
+        {
+            ProfileListBox.SelectedItem = null;
+            SteamGamesComboBox.SelectedItem = null;
+            SteamGamesComboBox.Text = string.Empty;
+
+            _originalProfileId = null;
+            _currentSteamAppId = string.Empty;
+            _profileIdManuallyEdited = false;
+
+            GameNameTextBox.Text = string.Empty;
+            ProfileIdTextBox.Text = string.Empty;
+            HasOwnLauncherCheckBox.IsChecked = false;
+            TargetProcessTextBox.Text = string.Empty;
+            LaunchWhenTargetStartsCheckBox.IsChecked = false;
+            GraceSecondsTextBox.Text = "25";
+            ExistingOptionsTextBox.Text = string.Empty;
+
+            _companions.Clear();
+            OwnLauncherPanel.Visibility = Visibility.Collapsed;
+            UpdateEmptyDropHint();
+            UpdateLaunchOptionOutput();
+        }
+        finally
+        {
+            _isLoadingUi = false;
+        }
+    }
+
+    private void LoadProfileToEditor(GameProfile profile)
+    {
+        _isLoadingUi = true;
+        try
+        {
+            _originalProfileId = profile.ProfileId;
+            _currentSteamAppId = profile.SteamAppId ?? string.Empty;
+            _profileIdManuallyEdited = true;
+
+            GameNameTextBox.Text = profile.GameName;
+            ProfileIdTextBox.Text = profile.ProfileId;
+            HasOwnLauncherCheckBox.IsChecked = profile.HasOwnLauncher;
+            TargetProcessTextBox.Text = profile.TargetProcessName;
+            LaunchWhenTargetStartsCheckBox.IsChecked = profile.LaunchCompanionsWhenTargetStarts;
+            GraceSecondsTextBox.Text = (profile.LauncherGraceSeconds > 0 ? profile.LauncherGraceSeconds : 25).ToString();
+
+            // Existing launch options are intentionally NOT stored in JSON.
+            ExistingOptionsTextBox.Text = string.Empty;
+
+            var matchedGame = _steamGames.FirstOrDefault(g =>
+                (!string.IsNullOrWhiteSpace(profile.SteamAppId) && g.AppId == profile.SteamAppId) ||
+                g.Name.Equals(profile.GameName, StringComparison.OrdinalIgnoreCase));
+            SteamGamesComboBox.SelectedItem = matchedGame;
+            if (matchedGame == null)
+                SteamGamesComboBox.Text = string.Empty;
+
+            _companions.Clear();
+            foreach (var c in profile.Companions)
+            {
+                _companions.Add(new CompanionApp
+                {
+                    Name = c.Name,
+                    Path = c.Path,
+                    Arguments = c.Arguments,
+                    WorkingDirectory = c.WorkingDirectory,
+                    Enabled = c.Enabled,
+                    CloseOnExit = c.CloseOnExit,
+                    SkipIfRunning = c.SkipIfRunning
+                });
+            }
+
+            OwnLauncherPanel.Visibility = profile.HasOwnLauncher ? Visibility.Visible : Visibility.Collapsed;
+            UpdateEmptyDropHint();
+            UpdateLaunchOptionOutput();
+        }
+        finally
+        {
+            _isLoadingUi = false;
+        }
+    }
+
+    private void UpdateEmptyDropHint()
+    {
+        EmptyDropHint.Visibility = _companions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateLaunchOptionOutput()
+    {
+        var runnerPath = Path.Combine(_baseDir, "runner.exe");
+        var sanitizedId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (string.IsNullOrWhiteSpace(sanitizedId))
+            sanitizedId = "<프로필ID>";
+
+        var existingOpts = ExistingOptionsTextBox.Text.Trim();
+        var cmd = $"\"{runnerPath}\" \"{sanitizedId}\" %command%";
+        if (!string.IsNullOrWhiteSpace(existingOpts))
+            cmd += $" {existingOpts}";
+
+        LaunchOptionOutputTextBox.Text = cmd;
+    }
+
+    private void SetStatus(string text)
+    {
+        StatusTextBlock.Text = text;
+    }
+
+    private void AddFilesAsCompanions(IEnumerable<string> paths)
+    {
+        int added = 0;
+        foreach (var rawPath in paths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath))
+                continue;
+
+            var app = ShortcutResolver.CreateFromDroppedPath(rawPath);
+            if (_companions.Any(c => c.Path.Equals(app.Path, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            _companions.Add(app);
+            added++;
+        }
+
+        if (added > 0)
+            SetStatus($"보조 프로그램 {added}개를 추가했습니다.");
+    }
+
+    private void SaveCurrentProfile()
+    {
+        CompanionsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+        CompanionsGrid.CommitEdit(DataGridEditingUnit.Row, true);
+
+        var gameName = GameNameTextBox.Text.Trim();
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+
+        if (string.IsNullOrWhiteSpace(profileId) && !string.IsNullOrWhiteSpace(gameName))
+        {
+            profileId = ProfileStorage.SanitizeProfileId(gameName);
+            ProfileIdTextBox.Text = profileId;
+        }
+
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            MessageBox.Show(this, "연결할 게임 이름 또는 프로필 ID를 입력해 주세요.", "저장 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
+            GameNameTextBox.Focus();
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(gameName))
+            gameName = profileId;
+
+        if (!int.TryParse(GraceSecondsTextBox.Text.Trim(), out int graceSec) || graceSec < 3)
+            graceSec = 25;
+
+        var profile = new GameProfile
+        {
+            Version = 1,
+            ProfileId = profileId,
+            GameName = gameName,
+            SteamAppId = _currentSteamAppId,
+            HasOwnLauncher = HasOwnLauncherCheckBox.IsChecked == true,
+            TargetProcessName = TargetProcessTextBox.Text.Trim(),
+            LaunchCompanionsWhenTargetStarts = LaunchWhenTargetStartsCheckBox.IsChecked == true,
+            LauncherGraceSeconds = Math.Clamp(graceSec, 3, 600),
+            Companions = _companions.ToList()
+        };
+
+        try
+        {
+            // If renamed, remove old profile file cleanly
+            if (!string.IsNullOrWhiteSpace(_originalProfileId) &&
+                !_originalProfileId.Equals(profile.ProfileId, StringComparison.OrdinalIgnoreCase))
+            {
+                ProfileStorage.Delete(_baseDir, _originalProfileId);
+            }
+
+            var savedPath = ProfileStorage.Save(_baseDir, profile);
+            _originalProfileId = profile.ProfileId;
+            ReloadProfiles(profile.ProfileId);
+            UpdateLaunchOptionOutput();
+            SetStatus($"저장 완료: {savedPath}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"프로필 저장 중 오류가 발생했습니다.\n{ex.Message}", "저장 오류", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // --- Event Handlers ---
+
+    private void Window_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.S && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            SaveCurrentProfile();
+            e.Handled = true;
+        }
+    }
+
+    private void ChangeBaseDirButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "runner.exe 및 profiles 폴더를 둘 위치 선택",
+            InitialDirectory = Directory.Exists(_baseDir) ? _baseDir : AppContext.BaseDirectory
+        };
+
+        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
+        {
+            _baseDir = dialog.FolderName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            BaseDirTextBox.Text = _baseDir;
+            UpdateRunnerBanner();
+            ReloadProfiles();
+            StartNewProfile();
+            SetStatus($"작업 폴더 변경됨: {_baseDir}");
+        }
+    }
+
+    private void OpenBaseDirButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Directory.Exists(_baseDir))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", _baseDir) { UseShellExecute = true });
+        }
+    }
+
+    private void CopyRunnerButton_Click(object sender, RoutedEventArgs e)
+    {
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "runner.exe"),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "runner", "target", "release", "runner.exe"))
+        };
+
+        var source = candidates.FirstOrDefault(File.Exists);
+        if (source == null)
+        {
+            var pick = new OpenFileDialog
+            {
+                Title = "복사할 runner.exe 선택",
+                Filter = "실행 파일 (*.exe)|*.exe"
+            };
+            if (pick.ShowDialog(this) != true)
+                return;
+            source = pick.FileName;
+        }
+
+        try
+        {
+            var dest = Path.Combine(_baseDir, "runner.exe");
+            File.Copy(source, dest, overwrite: true);
+            UpdateRunnerBanner();
+            SetStatus($"runner.exe 복사 완료: {dest}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"runner.exe 복사 실패:\n{ex.Message}", "오류", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void ProfileListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        if (ProfileListBox.SelectedItem is GameProfile profile)
+        {
+            LoadProfileToEditor(profile);
+            SetStatus($"프로필 불러옴: {profile.GameName}");
+        }
+    }
+
+    private void NewProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        StartNewProfile();
+        GameNameTextBox.Focus();
+        SetStatus("새 프로필 작성 중");
+    }
+
+    private void DeleteProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ProfileListBox.SelectedItem is not GameProfile profile)
+            return;
+
+        var res = MessageBox.Show(
+            this,
+            $"'{profile.GameName}' ({profile.ProfileId}.json) 프로필을 삭제하시겠습니까?",
+            "프로필 삭제",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (res != MessageBoxResult.Yes)
+            return;
+
+        ProfileStorage.Delete(_baseDir, profile.ProfileId);
+        ReloadProfiles();
+        StartNewProfile();
+        SetStatus($"프로필 삭제됨: {profile.ProfileId}");
+    }
+
+    private void SteamGamesComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        if (SteamGamesComboBox.SelectedItem is SteamGameInfo game)
+        {
+            _currentSteamAppId = game.AppId;
+            GameNameTextBox.Text = game.Name;
+            if (!_profileIdManuallyEdited || string.IsNullOrWhiteSpace(ProfileIdTextBox.Text))
+            {
+                _isLoadingUi = true;
+                ProfileIdTextBox.Text = ProfileStorage.SanitizeProfileId(game.Name);
+                _isLoadingUi = false;
+                UpdateLaunchOptionOutput();
+            }
+        }
+    }
+
+    private void RefreshSteamGamesButton_Click(object sender, RoutedEventArgs e)
+    {
+        LoadSteamGames();
+    }
+
+    private void GameNameTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        if (!_profileIdManuallyEdited)
+        {
+            _isLoadingUi = true;
+            ProfileIdTextBox.Text = ProfileStorage.SanitizeProfileId(GameNameTextBox.Text);
+            _isLoadingUi = false;
+            UpdateLaunchOptionOutput();
+        }
+    }
+
+    private void ProfileIdTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        _profileIdManuallyEdited = !string.IsNullOrWhiteSpace(ProfileIdTextBox.Text);
+        UpdateLaunchOptionOutput();
+    }
+
+    private void CompanionDropZone_PreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+        }
+    }
+
+    private void CompanionDropZone_Drop(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            AddFilesAsCompanions(files);
+            e.Handled = true;
+        }
+    }
+
+    private void AddCompanionButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "동시 실행할 프로그램 선택",
+            Filter = "실행 파일 및 바로가기 (*.exe;*.lnk;*.bat;*.cmd)|*.exe;*.lnk;*.bat;*.cmd|모든 파일 (*.*)|*.*",
+            Multiselect = true
+        };
+
+        if (dialog.ShowDialog(this) == true)
+        {
+            AddFilesAsCompanions(dialog.FileNames);
+        }
+    }
+
+    private void RemoveCompanionButton_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = CompanionsGrid.SelectedItems.Cast<CompanionApp>().ToList();
+        if (selected.Count == 0)
+            return;
+
+        foreach (var item in selected)
+            _companions.Remove(item);
+
+        SetStatus($"보조 프로그램 {selected.Count}개를 제거했습니다.");
+    }
+
+    private void HasOwnLauncherCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (OwnLauncherPanel == null) return;
+        OwnLauncherPanel.Visibility = HasOwnLauncherCheckBox.IsChecked == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void PickRunningProcessButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new ProcessPickerDialog { Owner = this };
+        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.SelectedProcessExe))
+        {
+            TargetProcessTextBox.Text = dialog.SelectedProcessExe;
+        }
+    }
+
+    private void PickTargetExeButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "본게임 실행 파일(.exe) 선택",
+            Filter = "실행 파일 (*.exe)|*.exe"
+        };
+
+        if (SteamGamesComboBox.SelectedItem is SteamGameInfo game && Directory.Exists(game.InstallDir))
+        {
+            dialog.InitialDirectory = game.InstallDir;
+        }
+
+        if (dialog.ShowDialog(this) == true)
+        {
+            TargetProcessTextBox.Text = Path.GetFileName(dialog.FileName);
+        }
+    }
+
+    private void ExistingOptionsTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateLaunchOptionOutput();
+    }
+
+    private void CopyLaunchOptionButton_Click(object sender, RoutedEventArgs e)
+    {
+        var text = LaunchOptionOutputTextBox.Text;
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+
+        try
+        {
+            Clipboard.SetText(text);
+            CopyLaunchOptionButton.Content = "복사됨!";
+            _copyResetTimer.Stop();
+            _copyResetTimer.Start();
+            SetStatus("스팀 시작 옵션을 클립보드에 복사했습니다.");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"클립보드 복사 실패:\n{ex.Message}", "오류", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void SaveProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        SaveCurrentProfile();
+    }
+}

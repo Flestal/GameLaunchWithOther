@@ -1,0 +1,15 @@
+# Rust build outputs
+/runner/target/
+runner.log
+
+# .NET / C# build outputs
+/configurator/bin/
+/configurator/obj/
+*.user
+*.suo
+.vs/
+
+# Packaged release artifacts & temporary build files
+/dist/
+/.build_tmp/
+/.smoke_test/
