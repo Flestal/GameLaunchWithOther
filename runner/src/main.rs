@@ -215,17 +215,56 @@ fn run_direct_game(
     ));
 
     let game_exe_str = game_exe.to_string_lossy().to_string();
-    let game_exe_lower = Path::new(game_exe)
+    let game_exe_name = Path::new(game_exe)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_string();
+    let game_exe_lower = game_exe_name.to_ascii_lowercase();
+
+    let preexisting_game_pids: HashSet<u32> = if game_exe_lower.ends_with(".exe") {
+        win32::find_processes_by_name(&game_exe_name)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let mut quick_exit = false;
     if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
         let game_pid = proc.pid();
         let started_at = Instant::now();
         proc.wait();
+
+        // Check briefly (up to 2.5s) if the game restarted itself (e.g., graphics settings change or DRM relaunch).
+        if game_exe_lower.ends_with(".exe") {
+            let restart_deadline = Instant::now() + Duration::from_millis(2500);
+            let mut restarted = false;
+            while Instant::now() < restart_deadline {
+                let any_new = win32::find_processes_by_name(&game_exe_name)
+                    .into_iter()
+                    .any(|pid| {
+                        !preexisting_game_pids.contains(&pid)
+                            && target_pid_matches_game(pid, &game_exe_str)
+                    });
+                if any_new {
+                    restarted = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+
+            if restarted {
+                logger.log(&format!(
+                    "Direct game '{game_exe_name}' restarted itself; continuing to wait until exit."
+                ));
+                win32::wait_for_process_name_exit_matching(&game_exe_name, |pid| {
+                    !preexisting_game_pids.contains(&pid)
+                        && target_pid_matches_game(pid, &game_exe_str)
+                });
+            }
+        }
+
         let elapsed = started_at.elapsed();
         logger.log(&format!(
             "Direct game exited after {:.1}s.",
@@ -235,9 +274,6 @@ fn run_direct_game(
             quick_exit = true;
             logger.log("Direct game exited within 10s; recording quickExit hint (may use a launcher/wrapper).");
         } else if let Some(folder) = extract_game_folder_hint(&game_exe_str) {
-            // Even if the initial process ran >10s (e.g., a launcher downloading an update),
-            // check briefly if another .exe under the same game folder is now running.
-            thread::sleep(Duration::from_millis(400));
             let needle = format!("\\{folder}\\");
             if win32::has_other_exe_in_folder(&needle, game_pid, &game_exe_lower) {
                 quick_exit = true;
@@ -341,10 +377,19 @@ fn target_pid_matches_game(pid: u32, expected_launcher_path: &str) -> bool {
     }
 }
 
-fn find_matching_target_pids(target_exe: &str, expected_launcher_path: &str) -> Vec<u32> {
+fn find_matching_target_pids(
+    target_exe: &str,
+    expected_launcher_path: &str,
+    preexisting_target_pids: &HashSet<u32>,
+) -> Vec<u32> {
     win32::find_processes_by_name(target_exe)
         .into_iter()
-        .filter(|&pid| target_pid_matches_game(pid, expected_launcher_path))
+        .filter(|&pid| {
+            // Accept any newly-started target process (even if installed in a different folder from
+            // the launcher), OR a preexisting one whose path matches this game's folder.
+            !preexisting_target_pids.contains(&pid)
+                || target_pid_matches_game(pid, expected_launcher_path)
+        })
         .collect()
 }
 
@@ -386,6 +431,14 @@ fn run_with_own_launcher(
         HashSet::new()
     };
 
+    let preexisting_target_pids: HashSet<u32> = if has_target {
+        win32::find_processes_by_name(target_exe)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     logger.log(&format!(
         "Launching game launcher: {} (launcher_exe='{}', target='{}', wait_while_launcher_alive={})",
         game_exe.to_string_lossy(),
@@ -421,7 +474,9 @@ fn run_with_own_launcher(
         let mut target_detected = false;
 
         loop {
-            if !find_matching_target_pids(target_exe, &expected_launcher_path).is_empty() {
+            if !find_matching_target_pids(target_exe, &expected_launcher_path, &preexisting_target_pids)
+                .is_empty()
+            {
                 target_detected = true;
                 logger.log(&format!("Detected target game process '{target_exe}'."));
                 break;
@@ -484,7 +539,8 @@ fn run_with_own_launcher(
         }
 
         win32::wait_for_process_name_exit_matching(target_exe, |pid| {
-            target_pid_matches_game(pid, &expected_launcher_path)
+            !preexisting_target_pids.contains(&pid)
+                || target_pid_matches_game(pid, &expected_launcher_path)
         });
         logger.log(&format!("Target game '{target_exe}' exited."));
 
@@ -941,18 +997,10 @@ fn close_launched_companions(
         //    unrelated instances of multi-process apps (e.g. Chrome) opened manually mid-game.
         // 2. Fall back to newly-started PIDs matching `track_exe_name` only when no descendants exist
         //    (e.g., stub exited and reparented the real app, like Squirrel Update.exe -> Discord.exe).
-        let mut matched_pids = Vec::new();
+        let mut candidate_pids = Vec::new();
         if handle_alive {
             if let Some(pid) = root_pid {
-                if still_owned_by_other(pid, root_created) {
-                    logger.log(&format!(
-                        "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
-                        item.name
-                    ));
-                } else {
-                    matched_pids.push(pid);
-                    all_wm_close_pids.insert(pid);
-                }
+                candidate_pids.push(pid);
             }
         }
         if item.track_exe_name.to_ascii_lowercase().ends_with(".exe") {
@@ -960,47 +1008,51 @@ fn close_launched_companions(
             if let Some(rpid) = root_pid {
                 let desc = win32::find_descendants_by_name(rpid, &item.track_exe_name);
                 for pid in desc {
-                    if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
+                    if !item.preexisting_pids.contains(&pid) && !candidate_pids.contains(&pid) {
+                        candidate_pids.push(pid);
                         found_descendants = true;
-                        let ct = win32::get_process_creation_time(pid);
-                        if still_owned_by_other(pid, ct) {
-                            logger.log(&format!(
-                                "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
-                                item.name
-                            ));
-                        } else {
-                            matched_pids.push(pid);
-                            all_wm_close_pids.insert(pid);
-                        }
                     }
                 }
             }
             if !found_descendants {
                 for pid in win32::find_processes_by_name(&item.track_exe_name) {
-                    if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
-                        let ct = win32::get_process_creation_time(pid);
-                        if still_owned_by_other(pid, ct) {
-                            logger.log(&format!(
-                                "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
-                                item.name
-                            ));
-                        } else {
-                            matched_pids.push(pid);
-                            all_wm_close_pids.insert(pid);
-                        }
+                    if !item.preexisting_pids.contains(&pid) && !candidate_pids.contains(&pid) {
+                        candidate_pids.push(pid);
                     }
                 }
             }
         }
 
-        if !matched_pids.is_empty() {
+        // If ANY process belonging to this multi-process companion is still owned by another active
+        // runner, skip closing the ENTIRE companion so child processes aren't partially killed.
+        let shared_with_other = candidate_pids.iter().any(|&pid| {
+            let ct = if Some(pid) == root_pid {
+                root_created
+            } else {
+                win32::get_process_creation_time(pid)
+            };
+            still_owned_by_other(pid, ct)
+        });
+
+        if shared_with_other {
             logger.log(&format!(
-                "Queued companion '{}' (track='{}', pids={matched_pids:?}, force={}).",
+                "Keeping shared companion '{}' (pids={candidate_pids:?}) alive: still used by another active game.",
+                item.name
+            ));
+            continue;
+        }
+
+        if !candidate_pids.is_empty() {
+            for &pid in &candidate_pids {
+                all_wm_close_pids.insert(pid);
+            }
+            logger.log(&format!(
+                "Queued companion '{}' (track='{}', pids={candidate_pids:?}, force={}).",
                 item.name, item.track_exe_name, item.force_terminate
             ));
             targets.push(CloseTarget::TrackedPids {
                 companion_idx: idx,
-                pids: matched_pids,
+                pids: candidate_pids,
                 force_terminate: item.force_terminate,
             });
         }
