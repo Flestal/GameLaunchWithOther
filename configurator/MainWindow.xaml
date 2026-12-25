@@ -57,7 +57,7 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="선택한 폴더에 runner.exe가 없습니다. 이 폴더로 runner.exe를 복사해야 스팀 시작 옵션이 동작합니다."
+                            <TextBlock Text="선택한 폴더에 runner.exe가 없습니다. 이 폴더로 runner.exe를 복사해야 스팀 실행 옵션이 동작합니다."
                                        Foreground="{StaticResource WarnText}"
                                        FontSize="12"
                                        VerticalAlignment="Center"/>
@@ -305,7 +305,7 @@
                     <!-- 4. Steam Launch Options Output Card -->
                     <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="14">
                         <StackPanel>
-                            <TextBlock Text="4. 스팀 시작 옵션 생성" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                            <TextBlock Text="4. 스팀 실행 옵션 생성" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
 
                             <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
@@ -313,7 +313,7 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="기존 시작 옵션 (선택):" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock Text="기존 실행 옵션 (선택):" Foreground="{StaticResource TextSecondary}"/>
                                     <TextBlock Text="JSON에 저장되지 않음" FontSize="10.5" Foreground="#7A8FA8"/>
                                 </StackPanel>
                                 <TextBox x:Name="ExistingOptionsTextBox"
@@ -323,7 +323,7 @@
                                          TextChanged="ExistingOptionsTextBox_TextChanged"/>
                             </Grid>
 
-                            <TextBlock Text="스팀 라이브러리 → 게임 우클릭 → 속성 → 일반 → 시작 옵션에 아래 값을 붙여넣으세요:"
+                            <TextBlock Text="스팀 라이브러리 → 게임 우클릭 → 속성 → 일반 → 실행 옵션에 아래 값을 붙여넣으세요:"
                                        FontSize="11.5"
                                        Foreground="{StaticResource TextSecondary}"
                                        Margin="0,0,0,6"/>

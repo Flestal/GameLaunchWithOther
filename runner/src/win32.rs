@@ -196,8 +196,8 @@ pub fn wait_for_process_name_exit(exe_name: &str) {
     loop {
         let pids = find_processes_by_name(exe_name);
         if pids.is_empty() {
-            // Brief double-check in case the process restarted itself immediately
-            thread::sleep(Duration::from_millis(600));
+            // Double-check in case the game briefly restarted itself (e.g., splash/handoff)
+            thread::sleep(Duration::from_millis(2500));
             if find_processes_by_name(exe_name).is_empty() {
                 return;
             }

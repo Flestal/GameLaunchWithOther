@@ -68,8 +68,8 @@ fn main() {
     if args.len() < 3 {
         win32::show_info_message(
             "GameLaunchWithOther Runner",
-            "이 실행 파일은 스팀 시작 옵션에서 호출하는 숨김 런처입니다.\n\n\
-             사용 예시 (스팀 시작 옵션):\n\
+            "이 실행 파일은 스팀 실행 옵션에서 호출하는 숨김 런처입니다.\n\n\
+             사용 방법 (스팀 실행 옵션):\n\
              \"...\\runner.exe\" \"프로필ID\" %command%\n\n\
              설정은 GameLaunchWithOther.exe를 실행해서 구성하세요.",
         );
@@ -164,31 +164,65 @@ fn run_with_own_launcher(
         launched = launch_companions(&profile.companions, logger);
     }
 
+    let launcher_exe_name = Path::new(game_exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let preexisting_launcher_pids: HashSet<u32> = if !launcher_exe_name.is_empty()
+        && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
+    {
+        win32::find_processes_by_name(&launcher_exe_name)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     logger.log(&format!(
-        "Launching game launcher: {} (target='{}')",
+        "Launching game launcher: {} (launcher_exe='{}', target='{}')",
         game_exe.to_string_lossy(),
+        launcher_exe_name,
         target_exe
     ));
 
-    let mut launcher_child: Child = match Command::new(game_exe).args(game_args).spawn() {
-        Ok(c) => c,
+    let spawn_time = Instant::now();
+    let mut launcher_child: Option<Child> = match Command::new(game_exe).args(game_args).spawn() {
+        Ok(c) => Some(c),
         Err(e) => {
-            logger.log(&format!("Failed to launch game launcher: {e}"));
-            close_launched_companions(&launched, logger);
-            return;
+            logger.log(&format!(
+                "Direct launcher spawn failed ({e}); retrying via ShellExecuteExW."
+            ));
+            let joined_args = join_windows_args(game_args);
+            let game_exe_str = game_exe.to_string_lossy();
+            match win32::shell_execute(&game_exe_str, &joined_args, "") {
+                Ok(_) => None,
+                Err(se) => {
+                    logger.log(&format!("Failed to launch game launcher: {se}"));
+                    close_launched_companions(&launched, logger);
+                    return;
+                }
+            }
         }
     };
 
     if !has_target {
         // No target game process specified -> wait for launcher to exit, do NOT auto-close companions.
         logger.log("No targetProcessName configured for own-launcher game; skipping auto-close.");
-        let _ = launcher_child.wait();
+        if let Some(mut child) = launcher_child {
+            let _ = child.wait();
+        }
         return;
     }
 
-    // Phase 1: Wait for the actual game process to appear while launcher runs (plus grace period after launcher exits).
-    let grace = Duration::from_secs(profile.launcher_grace_seconds);
-    let mut launcher_exited_at: Option<Instant> = None;
+    // Phase 1: Wait for the actual game process to appear.
+    // Many launchers (e.g., Steam bootstrapper -> updated Launcher.exe) spawn a new Launcher.exe PID
+    // and exit the original child immediately. Track BOTH the spawned child PID and any newly-started
+    // process matching `launcher_exe_name` so companions stay alive across launcher handoffs.
+    let configured_grace = Duration::from_secs(profile.launcher_grace_seconds);
+    let mut child_exited = launcher_child.is_none();
+    let mut launcher_exited_at: Option<(Instant, Duration)> = None;
     let mut target_detected = false;
 
     loop {
@@ -198,20 +232,56 @@ fn run_with_own_launcher(
             break;
         }
 
-        if launcher_exited_at.is_none() {
-            if let Ok(Some(_)) = launcher_child.try_wait() {
-                logger.log(&format!(
-                    "Launcher exited; waiting up to {}s for '{target_exe}'.",
-                    profile.launcher_grace_seconds
-                ));
-                launcher_exited_at = Some(Instant::now());
+        if !child_exited {
+            if let Some(ref mut child) = launcher_child {
+                if let Ok(Some(_)) = child.try_wait() {
+                    child_exited = true;
+                    logger.log("Initial launcher child process exited.");
+                }
             }
-        } else if let Some(exited_at) = launcher_exited_at {
-            if exited_at.elapsed() >= grace {
+        }
+
+        let same_name_alive = !launcher_exe_name.is_empty()
+            && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
+            && win32::find_processes_by_name(&launcher_exe_name)
+                .into_iter()
+                .any(|pid| !preexisting_launcher_pids.contains(&pid));
+
+        let launcher_alive = !child_exited || same_name_alive;
+
+        if launcher_alive {
+            if launcher_exited_at.is_some() {
                 logger.log(&format!(
-                    "Target '{target_exe}' did not start within grace period. Cleaning up."
+                    "Launcher process '{launcher_exe_name}' re-detected; resetting grace timer."
                 ));
-                break;
+                launcher_exited_at = None;
+            }
+        } else {
+            match launcher_exited_at {
+                None => {
+                    // If the initial launcher vanished in <5s with no same-name process running,
+                    // it likely handed off to a differently-named launcher (e.g. EA/Ubisoft/stub);
+                    // use a longer grace window so companions stay open while that launcher runs.
+                    let effective_grace = if spawn_time.elapsed() < Duration::from_secs(5) {
+                        configured_grace.max(Duration::from_secs(180))
+                    } else {
+                        configured_grace
+                    };
+                    logger.log(&format!(
+                        "Launcher exited; keeping companions alive and waiting up to {}s for '{target_exe}'.",
+                        effective_grace.as_secs()
+                    ));
+                    launcher_exited_at = Some((Instant::now(), effective_grace));
+                }
+                Some((exited_at, effective_grace)) => {
+                    if exited_at.elapsed() >= effective_grace {
+                        logger.log(&format!(
+                            "Target '{target_exe}' did not start within {}s grace period. Cleaning up.",
+                            effective_grace.as_secs()
+                        ));
+                        break;
+                    }
+                }
             }
         }
 
@@ -234,6 +304,20 @@ fn run_with_own_launcher(
 
     // Phase 4: Close only the companion apps that we started.
     close_launched_companions(&launched, logger);
+}
+
+fn join_windows_args(args: &[OsString]) -> String {
+    args.iter()
+        .map(|a| {
+            let s = a.to_string_lossy();
+            if s.is_empty() || s.contains([' ', '\t', '"']) {
+                format!("\"{}\"", s.replace('"', "\\\""))
+            } else {
+                s.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<LaunchedCompanion> {

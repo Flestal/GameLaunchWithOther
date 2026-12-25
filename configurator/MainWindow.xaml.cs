@@ -535,7 +535,7 @@ public partial class MainWindow : Window
             CopyLaunchOptionButton.Content = "복사됨!";
             _copyResetTimer.Stop();
             _copyResetTimer.Start();
-            SetStatus("스팀 시작 옵션을 클립보드에 복사했습니다.");
+            SetStatus("스팀 실행 옵션을 클립보드에 복사했습니다.");
         }
         catch (Exception ex)
         {
