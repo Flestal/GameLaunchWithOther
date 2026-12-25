@@ -327,7 +327,7 @@
                                         <Button Grid.Column="3" Content=".exe 선택..." Margin="6,0,0,0" Click="PickTargetExeButton_Click"/>
                                     </Grid>
 
-                                    <Grid>
+                                    <Grid Margin="0,0,0,8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
@@ -339,6 +339,11 @@
                                         <TextBlock Grid.Column="1" Text="런처 종료 후 대기(초):" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" Margin="16,0,8,0"/>
                                         <TextBox x:Name="GraceSecondsTextBox" Grid.Column="2" Text="25" HorizontalContentAlignment="Center"/>
                                     </Grid>
+
+                                    <CheckBox x:Name="WaitWhileLauncherAliveCheckBox"
+                                              IsChecked="True"
+                                              Content="런처가 열려 있는 동안 본게임 종료 무시 (업데이트·최적화 중 일시 실행 대응, 본게임 종료 후에도 런처가 남는 게임은 해제)"
+                                              VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -358,11 +363,18 @@
                                     <TextBlock Text="기존 실행 옵션 (선택):" Foreground="{StaticResource TextSecondary}"/>
                                     <TextBlock Text="JSON에 저장되지 않음" FontSize="10.5" Foreground="#7A8FA8"/>
                                 </StackPanel>
-                                <TextBox x:Name="ExistingOptionsTextBox"
-                                         Grid.Column="1"
-                                         FontFamily="Consolas, Malgun Gothic"
-                                         ToolTip="예: -popupwindow --Xmx16G"
-                                         TextChanged="ExistingOptionsTextBox_TextChanged"/>
+                                <StackPanel Grid.Column="1">
+                                    <TextBox x:Name="ExistingOptionsTextBox"
+                                             FontFamily="Consolas, Malgun Gothic"
+                                             ToolTip="예: -popupwindow --Xmx16G"
+                                             TextChanged="ExistingOptionsTextBox_TextChanged"/>
+                                    <TextBlock x:Name="CommandDuplicateWarningTextBlock"
+                                               Visibility="Collapsed"
+                                               Text="기존 실행 옵션에 포함된 %command%는 중복을 막기 위해 자동으로 제거했습니다."
+                                               Foreground="{StaticResource WarnText}"
+                                               FontSize="11"
+                                               Margin="2,4,0,0"/>
+                                </StackPanel>
                             </Grid>
 
                             <TextBlock Text="스팀 라이브러리 → 게임 우클릭 → 속성 → 일반 → 실행 옵션에 아래 값을 붙여넣으세요:"

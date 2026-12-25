@@ -23,6 +23,7 @@ pub struct GameProfile {
     pub has_own_launcher: bool,
     pub target_process_name: String,
     pub launch_companions_when_target_starts: bool,
+    pub wait_while_launcher_alive: bool,
     pub launcher_grace_seconds: u64,
     pub companions: Vec<CompanionApp>,
 }
@@ -110,6 +111,7 @@ impl GameProfile {
                 "launchCompanionsWhenTargetStarts",
                 false,
             ),
+            wait_while_launcher_alive: get_bool("waitWhileLauncherAlive", true),
             launcher_grace_seconds: grace,
             companions,
         })
@@ -183,6 +185,7 @@ mod tests {
         assert!(p.has_own_launcher);
         assert_eq!(p.target_process_name, "Warframe.x64.exe");
         assert!(p.launch_companions_when_target_starts);
+        assert!(p.wait_while_launcher_alive);
         assert_eq!(p.launcher_grace_seconds, 30);
         assert_eq!(p.companions.len(), 2);
         assert_eq!(p.companions[0].process_name, "Discord.exe");

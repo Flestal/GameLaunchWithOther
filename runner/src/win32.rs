@@ -66,6 +66,18 @@ struct SHELLEXECUTEINFOW {
 
 type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
+#[repr(C)]
+struct SYSTEMTIME {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
@@ -76,6 +88,7 @@ extern "system" {
     fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) -> BOOL;
     fn GetProcessId(Process: HANDLE) -> DWORD;
     fn GetLastError() -> DWORD;
+    fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     fn CloseHandle(hObject: HANDLE) -> BOOL;
 }
 
@@ -98,6 +111,17 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+pub fn local_timestamp_string() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
 }
 
 pub fn show_info_message(title: &str, text: &str) {

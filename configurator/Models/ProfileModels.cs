@@ -92,6 +92,7 @@ public class GameProfile
     public bool HasOwnLauncher { get; set; }
     public string TargetProcessName { get; set; } = string.Empty;
     public bool LaunchCompanionsWhenTargetStarts { get; set; }
+    public bool WaitWhileLauncherAlive { get; set; } = true;
     public int LauncherGraceSeconds { get; set; } = 25;
     public List<CompanionApp> Companions { get; set; } = new();
 }

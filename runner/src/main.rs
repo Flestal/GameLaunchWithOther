@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use profile::{CompanionApp, GameProfile};
 
@@ -84,10 +84,7 @@ impl Logger {
     }
 
     fn log(&self, msg: &str) {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = win32::local_timestamp_string();
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -187,7 +184,7 @@ fn run_direct_game(
     game_args: &[OsString],
     logger: &Logger,
 ) {
-    let mut launched = launch_companions(&profile.companions, logger);
+    let (mut launched, skipped_running) = launch_companions(&profile.companions, logger);
 
     logger.log(&format!(
         "Launching direct game: {}",
@@ -199,7 +196,34 @@ fn run_direct_game(
         logger.log("Direct game exited.");
     }
 
-    close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
+    close_launched_companions(
+        runner_dir,
+        &profile.profile_id,
+        &mut launched,
+        &skipped_running,
+        logger,
+    );
+}
+
+fn is_launcher_still_alive(
+    launcher_proc: &mut GameProcess,
+    child_exited: &mut bool,
+    launcher_exe_name: &str,
+    preexisting_launcher_pids: &HashSet<u32>,
+    logger: &Logger,
+) -> bool {
+    if !*child_exited && launcher_proc.has_exited() {
+        *child_exited = true;
+        logger.log("Initial launcher process exited.");
+    }
+
+    let same_name_alive = !launcher_exe_name.is_empty()
+        && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
+        && win32::find_processes_by_name(launcher_exe_name)
+            .into_iter()
+            .any(|pid| !preexisting_launcher_pids.contains(&pid));
+
+    !*child_exited || same_name_alive
 }
 
 fn run_with_own_launcher(
@@ -213,8 +237,14 @@ fn run_with_own_launcher(
     let has_target = !target_exe.is_empty();
 
     let mut launched: Vec<LaunchedCompanion> = Vec::new();
+    let mut skipped_running: HashSet<String> = HashSet::new();
+    let mut companions_launched = false;
+
     if !has_target || !profile.launch_companions_when_target_starts {
-        launched = launch_companions(&profile.companions, logger);
+        let (l, s) = launch_companions(&profile.companions, logger);
+        launched = l;
+        skipped_running = s;
+        companions_launched = true;
     }
 
     let launcher_exe_name = Path::new(game_exe)
@@ -234,15 +264,22 @@ fn run_with_own_launcher(
     };
 
     logger.log(&format!(
-        "Launching game launcher: {} (launcher_exe='{}', target='{}')",
+        "Launching game launcher: {} (launcher_exe='{}', target='{}', wait_while_launcher_alive={})",
         game_exe.to_string_lossy(),
         launcher_exe_name,
-        target_exe
+        target_exe,
+        profile.wait_while_launcher_alive
     ));
 
     let spawn_time = Instant::now();
     let Some(mut launcher_proc) = spawn_game_process(game_exe, game_args, logger) else {
-        close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
+        close_launched_companions(
+            runner_dir,
+            &profile.profile_id,
+            &mut launched,
+            &skipped_running,
+            logger,
+        );
         return;
     };
 
@@ -254,78 +291,104 @@ fn run_with_own_launcher(
 
     let configured_grace = Duration::from_secs(profile.launcher_grace_seconds);
     let mut child_exited = false;
-    let mut launcher_exited_at: Option<(Instant, Duration)> = None;
-    let mut target_detected = false;
 
     loop {
-        if !win32::find_processes_by_name(target_exe).is_empty() {
-            target_detected = true;
-            logger.log(&format!("Detected target game process '{target_exe}'."));
-            break;
-        }
+        let mut launcher_exited_at: Option<(Instant, Duration)> = None;
+        let mut target_detected = false;
 
-        if !child_exited && launcher_proc.has_exited() {
-            child_exited = true;
-            logger.log("Initial launcher process exited.");
-        }
-
-        let same_name_alive = !launcher_exe_name.is_empty()
-            && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
-            && win32::find_processes_by_name(&launcher_exe_name)
-                .into_iter()
-                .any(|pid| !preexisting_launcher_pids.contains(&pid));
-
-        let launcher_alive = !child_exited || same_name_alive;
-
-        if launcher_alive {
-            if launcher_exited_at.is_some() {
-                logger.log(&format!(
-                    "Launcher process '{launcher_exe_name}' re-detected; resetting grace timer."
-                ));
-                launcher_exited_at = None;
+        loop {
+            if !win32::find_processes_by_name(target_exe).is_empty() {
+                target_detected = true;
+                logger.log(&format!("Detected target game process '{target_exe}'."));
+                break;
             }
-        } else {
-            match launcher_exited_at {
-                None => {
-                    let effective_grace = if spawn_time.elapsed() < Duration::from_secs(5) {
-                        configured_grace.max(Duration::from_secs(180))
-                    } else {
-                        configured_grace
-                    };
+
+            let launcher_alive = is_launcher_still_alive(
+                &mut launcher_proc,
+                &mut child_exited,
+                &launcher_exe_name,
+                &preexisting_launcher_pids,
+                logger,
+            );
+
+            if launcher_alive {
+                if launcher_exited_at.is_some() {
                     logger.log(&format!(
-                        "Launcher exited; keeping companions alive and waiting up to {}s for '{target_exe}'.",
-                        effective_grace.as_secs()
+                        "Launcher process '{launcher_exe_name}' re-detected; resetting grace timer."
                     ));
-                    launcher_exited_at = Some((Instant::now(), effective_grace));
+                    launcher_exited_at = None;
                 }
-                Some((exited_at, effective_grace)) => {
-                    if exited_at.elapsed() >= effective_grace {
+            } else {
+                match launcher_exited_at {
+                    None => {
+                        let effective_grace = if spawn_time.elapsed() < Duration::from_secs(5) {
+                            configured_grace.max(Duration::from_secs(180))
+                        } else {
+                            configured_grace
+                        };
                         logger.log(&format!(
-                            "Target '{target_exe}' did not start within {}s grace period. Cleaning up.",
+                            "Launcher exited; keeping companions alive and waiting up to {}s for '{target_exe}'.",
                             effective_grace.as_secs()
                         ));
-                        break;
+                        launcher_exited_at = Some((Instant::now(), effective_grace));
+                    }
+                    Some((exited_at, effective_grace)) => {
+                        if exited_at.elapsed() >= effective_grace {
+                            logger.log(&format!(
+                                "Target '{target_exe}' did not start within {}s grace period. Cleaning up.",
+                                effective_grace.as_secs()
+                            ));
+                            break;
+                        }
                     }
                 }
             }
+
+            thread::sleep(Duration::from_millis(500));
         }
 
-        thread::sleep(Duration::from_millis(500));
+        if !target_detected {
+            break;
+        }
+
+        if !companions_launched && profile.launch_companions_when_target_starts {
+            let (l, s) = launch_companions(&profile.companions, logger);
+            launched = l;
+            skipped_running = s;
+            companions_launched = true;
+        }
+
+        win32::wait_for_process_name_exit(target_exe);
+        logger.log(&format!("Target game '{target_exe}' exited."));
+
+        // Some launchers (e.g., Warframe) invoke the game executable briefly during updates or
+        // cache optimization while the launcher itself remains open. If configured and the launcher
+        // is still running, return to waiting instead of closing companions prematurely.
+        if profile.wait_while_launcher_alive
+            && is_launcher_still_alive(
+                &mut launcher_proc,
+                &mut child_exited,
+                &launcher_exe_name,
+                &preexisting_launcher_pids,
+                logger,
+            )
+        {
+            logger.log(&format!(
+                "Launcher '{launcher_exe_name}' is still running after '{target_exe}' exited (likely update/preprocess step). Continuing to wait."
+            ));
+            continue;
+        }
+
+        break;
     }
 
-    if !target_detected {
-        close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
-        return;
-    }
-
-    if profile.launch_companions_when_target_starts {
-        launched = launch_companions(&profile.companions, logger);
-    }
-
-    win32::wait_for_process_name_exit(target_exe);
-    logger.log(&format!("Target game '{target_exe}' exited."));
-
-    close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
+    close_launched_companions(
+        runner_dir,
+        &profile.profile_id,
+        &mut launched,
+        &skipped_running,
+        logger,
+    );
 }
 
 fn join_windows_args(args: &[OsString]) -> String {
@@ -342,8 +405,12 @@ fn join_windows_args(args: &[OsString]) -> String {
         .join(" ")
 }
 
-fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<LaunchedCompanion> {
+fn launch_companions(
+    companions: &[CompanionApp],
+    logger: &Logger,
+) -> (Vec<LaunchedCompanion>, HashSet<String>) {
     let mut launched = Vec::new();
+    let mut skipped_running = HashSet::new();
 
     for app in companions {
         if !app.enabled {
@@ -376,6 +443,7 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
                 "Skipping companion '{}' (track='{}'): already running.",
                 app.name, track_exe_name
             ));
+            skipped_running.insert(app.name.clone());
             continue;
         }
 
@@ -437,7 +505,7 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
         }
     }
 
-    launched
+    (launched, skipped_running)
 }
 
 enum CloseTarget {
@@ -459,6 +527,7 @@ fn close_launched_companions(
     runner_dir: &Path,
     profile_id: &str,
     launched: &mut [LaunchedCompanion],
+    skipped_running: &HashSet<String>,
     logger: &Logger,
 ) {
     let mut targets: Vec<CloseTarget> = Vec::new();
@@ -523,7 +592,7 @@ fn close_launched_companions(
     }
 
     if targets.is_empty() {
-        update_unclosed_hints(runner_dir, profile_id, &[], logger);
+        update_unclosed_hints(runner_dir, profile_id, &[], skipped_running, logger);
         return;
     }
 
@@ -615,15 +684,23 @@ fn close_launched_companions(
         }
     }
 
-    update_unclosed_hints(runner_dir, profile_id, &unclosed_no_force_names, logger);
+    update_unclosed_hints(
+        runner_dir,
+        profile_id,
+        &unclosed_no_force_names,
+        skipped_running,
+        logger,
+    );
 }
 
 /// Persists (or clears) names of companion apps that remained alive after `WM_CLOSE` with `forceTerminate=false`
 /// into `runner_hints.json` so the configurator UI can notify the user next time they open the profile.
+/// Preserves existing hints for apps skipped via `skipIfRunning` so the hint is not lost on consecutive runs.
 fn update_unclosed_hints(
     runner_dir: &Path,
     profile_id: &str,
     unclosed_names: &[String],
+    skipped_running: &HashSet<String>,
     logger: &Logger,
 ) {
     if profile_id.trim().is_empty() {
@@ -651,16 +728,28 @@ fn update_unclosed_hints(
         }
     }
 
-    if unclosed_names.is_empty() {
-        map.remove(profile_id);
-    } else {
-        let mut dedup = Vec::new();
-        for n in unclosed_names {
-            if !dedup.contains(n) {
-                dedup.push(n.clone());
+    let mut merged: Vec<String> = Vec::new();
+    if let Some(prev_names) = map.get(profile_id) {
+        for prev in prev_names {
+            if skipped_running
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(prev))
+                && !merged.iter().any(|m| m.eq_ignore_ascii_case(prev))
+            {
+                merged.push(prev.clone());
             }
         }
-        map.insert(profile_id.to_string(), dedup);
+    }
+    for n in unclosed_names {
+        if !merged.iter().any(|m| m.eq_ignore_ascii_case(n)) {
+            merged.push(n.clone());
+        }
+    }
+
+    if merged.is_empty() {
+        map.remove(profile_id);
+    } else {
+        map.insert(profile_id.to_string(), merged);
     }
 
     if map.is_empty() {

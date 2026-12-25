@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -111,6 +112,7 @@ public partial class MainWindow : Window
             HasOwnLauncherCheckBox.IsChecked = false;
             TargetProcessTextBox.Text = string.Empty;
             LaunchWhenTargetStartsCheckBox.IsChecked = false;
+            WaitWhileLauncherAliveCheckBox.IsChecked = true;
             GraceSecondsTextBox.Text = "25";
             ExistingOptionsTextBox.Text = string.Empty;
 
@@ -140,6 +142,7 @@ public partial class MainWindow : Window
             HasOwnLauncherCheckBox.IsChecked = profile.HasOwnLauncher;
             TargetProcessTextBox.Text = profile.TargetProcessName;
             LaunchWhenTargetStartsCheckBox.IsChecked = profile.LaunchCompanionsWhenTargetStarts;
+            WaitWhileLauncherAliveCheckBox.IsChecked = profile.WaitWhileLauncherAlive;
             GraceSecondsTextBox.Text = (profile.LauncherGraceSeconds > 0 ? profile.LauncherGraceSeconds : 25).ToString();
 
             // Existing launch options are intentionally NOT stored in JSON.
@@ -215,6 +218,10 @@ public partial class MainWindow : Window
         UnclosedHintBanner.Visibility = Visibility.Collapsed;
     }
 
+    private static readonly Regex CommandTokenRegex = new(
+        "%command%",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private void UpdateLaunchOptionOutput()
     {
         var runnerPath = Path.Combine(_baseDir, "runner.exe");
@@ -222,10 +229,17 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(sanitizedId))
             sanitizedId = "<프로필ID>";
 
-        var existingOpts = ExistingOptionsTextBox.Text.Trim();
+        var rawExisting = ExistingOptionsTextBox.Text.Trim();
+        var hasDuplicateCommand = CommandTokenRegex.IsMatch(rawExisting);
+        CommandDuplicateWarningTextBlock.Visibility = hasDuplicateCommand ? Visibility.Visible : Visibility.Collapsed;
+
+        var cleanedExisting = hasDuplicateCommand
+            ? Regex.Replace(CommandTokenRegex.Replace(rawExisting, " "), @"\s+", " ").Trim()
+            : rawExisting;
+
         var cmd = $"\"{runnerPath}\" \"{sanitizedId}\" %command%";
-        if (!string.IsNullOrWhiteSpace(existingOpts))
-            cmd += $" {existingOpts}";
+        if (!string.IsNullOrWhiteSpace(cleanedExisting))
+            cmd += $" {cleanedExisting}";
 
         LaunchOptionOutputTextBox.Text = cmd;
     }
@@ -306,6 +320,7 @@ public partial class MainWindow : Window
             HasOwnLauncher = HasOwnLauncherCheckBox.IsChecked == true,
             TargetProcessName = TargetProcessTextBox.Text.Trim(),
             LaunchCompanionsWhenTargetStarts = LaunchWhenTargetStartsCheckBox.IsChecked == true,
+            WaitWhileLauncherAlive = WaitWhileLauncherAliveCheckBox.IsChecked == true,
             LauncherGraceSeconds = Math.Clamp(graceSec, 3, 600),
             Companions = _companions.ToList()
         };
