@@ -537,7 +537,11 @@ public partial class MainWindow : Window
                 SetStatus($"프로필 ID 변경 저장 완료 ({oldProfileId} → {profile.ProfileId}) - 스팀 실행 옵션을 다시 복사해 적용하세요.");
                 MessageBox.Show(
                     this,
-                    $"프로필 ID가 '{oldProfileId}'에서 '{profile.ProfileId}'(으)로 변경되었습니다.\n\n스팀 게임 속성 → 일반 → 실행 옵션에 새 실행 옵션을 다시 복사해 붙여넣어 주세요.",
+                    $"프로필 ID가 '{oldProfileId}'에서 '{profile.ProfileId}'(으)로 변경되었습니다.\n\n" +
+                    "스팀 게임 속성 → 일반 → 실행 옵션에 새 실행 옵션을 다시 복사해 붙여넣어 주세요.\n\n" +
+                    "※ 기존 스팀 실행 옵션(-dx11, -popupwindow 등)은 프로필에 저장되지 않으므로,\n" +
+                    "기존 옵션을 쓰고 있었다면 '기존 실행 옵션' 칸에 먼저 입력한 뒤 복사하거나\n" +
+                    "스팀 실행 옵션에서 프로필 ID 부분만 직접 수정해 주세요.",
                     "스팀 실행 옵션 업데이트 필요",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
