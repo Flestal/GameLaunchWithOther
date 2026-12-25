@@ -24,6 +24,8 @@ const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
 const SYNCHRONIZE: DWORD = 0x0010_0000;
 const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_CREATE_PROCESS: DWORD = 0x0080;
+const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
 const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 const INFINITE: DWORD = 0xFFFF_FFFF;
@@ -104,6 +106,12 @@ struct PROCESS_INFORMATION {
 }
 
 #[repr(C)]
+struct FILETIME {
+    dwLowDateTime: DWORD,
+    dwHighDateTime: DWORD,
+}
+
+#[repr(C)]
 struct SYSTEMTIME {
     wYear: u16,
     wMonth: u16,
@@ -126,6 +134,13 @@ extern "system" {
     fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
     fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) -> BOOL;
     fn GetProcessId(Process: HANDLE) -> DWORD;
+    fn GetProcessTimes(
+        hProcess: HANDLE,
+        lpCreationTime: *mut FILETIME,
+        lpExitTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
     fn GetLastError() -> DWORD;
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     fn CloseHandle(hObject: HANDLE) -> BOOL;
@@ -217,6 +232,16 @@ impl OwnedProcess {
         self.pid
     }
 
+    /// Returns the exact 64-bit Win32 FILETIME creation timestamp of this process.
+    pub fn creation_time(&self) -> Option<u64> {
+        if !self.handle.is_null() {
+            if let Some(t) = get_handle_creation_time(self.handle) {
+                return Some(t);
+            }
+        }
+        self.pid.and_then(get_process_creation_time)
+    }
+
     /// Waits via kernel `WaitForSingleObject` (0% CPU) if a handle was returned.
     pub fn wait(&self) {
         if !self.handle.is_null() {
@@ -260,6 +285,83 @@ impl Drop for OwnedProcess {
             self.handle = null_mut();
         }
     }
+}
+
+fn get_handle_creation_time(handle: HANDLE) -> Option<u64> {
+    if handle.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut creation: FILETIME = zeroed();
+        let mut exit: FILETIME = zeroed();
+        let mut kernel: FILETIME = zeroed();
+        let mut user: FILETIME = zeroed();
+        if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the 64-bit Win32 FILETIME creation timestamp for `pid` (used with PID to uniquely
+/// identify a process instance without PID-reuse ambiguity).
+pub fn get_process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let result = get_handle_creation_time(h);
+        CloseHandle(h);
+        result
+    }
+}
+
+/// Returns true if an environment variable belongs to Steam's game session / overlay injection
+/// and should NOT be inherited by companion apps.
+pub fn is_steam_session_env_var(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "steamappid"
+            | "steamgameid"
+            | "steamoverlaygameid"
+            | "steamclientlaunch"
+            | "steamenv"
+            | "steamtenfoot"
+            | "enable_vk_layer_valve_steam_overlay"
+    ) || lower.starts_with("steam_compat_")
+        || lower.starts_with("steam_fossilize_")
+}
+
+/// Builds a sorted, double-null-terminated UTF-16 Windows environment block stripped of Steam
+/// game-session variables so companion apps never misidentify themselves as the launched game.
+fn build_clean_companion_env_block() -> Vec<u16> {
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let ks = k.to_string_lossy().into_owned();
+            if is_steam_session_env_var(&ks) {
+                None
+            } else {
+                Some((ks, v.to_string_lossy().into_owned()))
+            }
+        })
+        .collect();
+
+    vars.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in vars {
+        let entry = format!("{k}={v}");
+        block.extend(OsStr::new(&entry).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 /// Finds the desktop shell `explorer.exe` PID for the current user session.
@@ -343,6 +445,8 @@ pub fn spawn_detached_via_explorer(
             Some(to_wide_null(working_dir))
         };
 
+        let mut env_block = build_clean_companion_env_block();
+
         let mut si_ex: STARTUPINFOEXW = zeroed();
         si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as DWORD;
         si_ex.lpAttributeList = attr_ptr;
@@ -354,8 +458,8 @@ pub fn spawn_detached_via_explorer(
             null_mut(),
             null_mut(),
             0, // Do NOT inherit handles from runner/Steam
-            EXTENDED_STARTUPINFO_PRESENT,
-            null_mut(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr() as *mut core::ffi::c_void,
             w_dir.as_ref().map_or(null(), |v| v.as_ptr()),
             &mut si_ex.StartupInfo as *mut STARTUPINFOW,
             &mut pi,

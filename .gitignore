@@ -2,6 +2,7 @@
 /runner/target/
 runner.log
 runner_hints.json
+runner_state.json
 
 # .NET / C# build outputs
 /configurator/bin/

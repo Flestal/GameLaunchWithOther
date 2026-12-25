@@ -30,16 +30,28 @@ pub struct GameProfile {
 
 impl GameProfile {
     pub fn resolve_profile_path(runner_dir: &Path, arg: &str) -> PathBuf {
-        let candidate = PathBuf::from(arg);
-        if candidate.is_file() {
-            return candidate;
-        }
+        let profiles_dir = runner_dir.join("profiles");
         let file_name = if arg.to_ascii_lowercase().ends_with(".json") {
             arg.to_string()
         } else {
             format!("{arg}.json")
         };
-        runner_dir.join("profiles").join(file_name)
+        let in_profiles = profiles_dir.join(&file_name);
+
+        let looks_like_explicit_path = arg.contains('\\')
+            || arg.contains('/')
+            || arg.to_ascii_lowercase().ends_with(".json");
+
+        if looks_like_explicit_path {
+            let direct = PathBuf::from(arg);
+            if direct.is_file() {
+                return direct;
+            }
+        }
+
+        // Always prefer `<runner_dir>/profiles/<id>.json` for plain profile IDs so an
+        // extensionless file with the same name in the game's working directory is never misread.
+        in_profiles
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -192,5 +204,14 @@ mod tests {
         assert!(p.companions[0].force_terminate);
         assert_eq!(p.companions[1].process_name, "");
         assert!(!p.companions[1].force_terminate);
+    }
+
+    #[test]
+    fn resolves_plain_profile_id_under_profiles_dir() {
+        let runner_dir = Path::new(r"E:\Autorun");
+        assert_eq!(
+            GameProfile::resolve_profile_path(runner_dir, "Warframe"),
+            PathBuf::from(r"E:\Autorun\profiles\Warframe.json")
+        );
     }
 }

@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
@@ -14,11 +16,15 @@ namespace GameLaunchWithOther;
 
 public partial class MainWindow : Window
 {
+    private const string BaseWindowTitle = "GameLaunchWithOther - 스팀 동시 실행 설정기";
+
     private string _baseDir;
     private bool _isLoadingUi;
+    private bool _isDirty;
     private bool _profileIdManuallyEdited;
     private string _currentSteamAppId = string.Empty;
     private string? _originalProfileId;
+    private GameProfile? _selectedProfileItem;
     private SteamGameInfo? _selectedSteamGame;
     private List<string> _currentUnclosedNames = new();
 
@@ -37,7 +43,7 @@ public partial class MainWindow : Window
 
         ProfileListBox.ItemsSource = _profiles;
         CompanionsGrid.ItemsSource = _companions;
-        _companions.CollectionChanged += (_, _) => UpdateEmptyDropHint();
+        _companions.CollectionChanged += Companions_CollectionChanged;
 
         _copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
         _copyResetTimer.Tick += (_, _) =>
@@ -86,6 +92,7 @@ public partial class MainWindow : Window
                 if (match != null)
                 {
                     ProfileListBox.SelectedItem = match;
+                    _selectedProfileItem = match;
                 }
             }
         }
@@ -101,6 +108,7 @@ public partial class MainWindow : Window
         try
         {
             ProfileListBox.SelectedItem = null;
+            _selectedProfileItem = null;
             SteamGamesComboBox.SelectedItem = null;
             SteamGamesComboBox.Text = string.Empty;
 
@@ -123,6 +131,7 @@ public partial class MainWindow : Window
             UpdateUnclosedHintBanner(null);
             UpdateEmptyDropHint();
             UpdateLaunchOptionOutput();
+            SetDirty(false);
         }
         finally
         {
@@ -135,6 +144,7 @@ public partial class MainWindow : Window
         _isLoadingUi = true;
         try
         {
+            _selectedProfileItem = profile;
             _originalProfileId = profile.ProfileId;
             _currentSteamAppId = profile.SteamAppId ?? string.Empty;
             _profileIdManuallyEdited = true;
@@ -179,11 +189,70 @@ public partial class MainWindow : Window
             UpdateUnclosedHintBanner(profile.ProfileId);
             UpdateEmptyDropHint();
             UpdateLaunchOptionOutput();
+            SetDirty(false);
         }
         finally
         {
             _isLoadingUi = false;
         }
+    }
+
+    private void SetDirty(bool dirty)
+    {
+        _isDirty = dirty;
+        Title = dirty ? $"{BaseWindowTitle} *" : BaseWindowTitle;
+    }
+
+    private void MarkDirtyIfInteractive()
+    {
+        if (!_isLoadingUi)
+            SetDirty(true);
+    }
+
+    private void Companions_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.OldItems != null)
+        {
+            foreach (CompanionApp item in e.OldItems)
+                item.PropertyChanged -= Companion_PropertyChanged;
+        }
+        if (e.NewItems != null)
+        {
+            foreach (CompanionApp item in e.NewItems)
+                item.PropertyChanged += Companion_PropertyChanged;
+        }
+        UpdateEmptyDropHint();
+        MarkDirtyIfInteractive();
+    }
+
+    private void Companion_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        MarkDirtyIfInteractive();
+    }
+
+    /// <summary>
+    /// If there are unsaved edits, asks the user whether to save, discard, or cancel navigation.
+    /// Returns true if safe to proceed, false if the user cancelled or saving failed.
+    /// </summary>
+    private bool ConfirmUnsavedChanges()
+    {
+        if (!_isDirty)
+            return true;
+
+        var res = MessageBox.Show(
+            this,
+            "저장하지 않은 변경 사항이 있습니다.\n이동하기 전에 저장하시겠습니까?",
+            "저장하지 않은 변경 사항",
+            MessageBoxButton.YesNoCancel,
+            MessageBoxImage.Warning);
+
+        if (res == MessageBoxResult.Cancel)
+            return false;
+
+        if (res == MessageBoxResult.Yes)
+            return SaveCurrentProfile();
+
+        return true;
     }
 
     private void UpdateEmptyDropHint()
@@ -310,7 +379,7 @@ public partial class MainWindow : Window
             SetStatus($"보조 프로그램 {added}개를 추가했습니다.");
     }
 
-    private void SaveCurrentProfile()
+    private bool SaveCurrentProfile()
     {
         CompanionsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
         CompanionsGrid.CommitEdit(DataGridEditingUnit.Row, true);
@@ -328,7 +397,7 @@ public partial class MainWindow : Window
         {
             MessageBox.Show(this, "연결할 게임 이름 또는 프로필 ID를 입력해 주세요.", "저장 오류", MessageBoxButton.OK, MessageBoxImage.Warning);
             GameNameTextBox.Focus();
-            return;
+            return false;
         }
 
         if (string.IsNullOrWhiteSpace(gameName))
@@ -345,7 +414,7 @@ public partial class MainWindow : Window
             if (confirmEmptyTarget != MessageBoxResult.Yes)
             {
                 TargetProcessTextBox.Focus();
-                return;
+                return false;
             }
         }
 
@@ -381,7 +450,7 @@ public partial class MainWindow : Window
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
             if (confirm != MessageBoxResult.Yes)
-                return;
+                return false;
         }
 
         try
@@ -405,6 +474,7 @@ public partial class MainWindow : Window
             ReloadProfiles(profile.ProfileId);
             UpdateUnclosedHintBanner(profile.ProfileId);
             UpdateLaunchOptionOutput();
+            SetDirty(false);
 
             if (isRenaming)
             {
@@ -420,14 +490,30 @@ public partial class MainWindow : Window
             {
                 SetStatus($"저장 완료: {savedPath}");
             }
+
+            return true;
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, $"프로필 저장 중 오류가 발생했습니다.\n{ex.Message}", "저장 오류", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
         }
     }
 
     // --- Event Handlers ---
+
+    private void Window_Closing(object sender, CancelEventArgs e)
+    {
+        if (!ConfirmUnsavedChanges())
+        {
+            e.Cancel = true;
+        }
+    }
+
+    private void EditorField_Changed(object sender, RoutedEventArgs e)
+    {
+        MarkDirtyIfInteractive();
+    }
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {
@@ -440,6 +526,9 @@ public partial class MainWindow : Window
 
     private void ChangeBaseDirButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ConfirmUnsavedChanges())
+            return;
+
         var dialog = new OpenFolderDialog
         {
             Title = "runner.exe 및 profiles 폴더를 둘 위치 선택",
@@ -502,15 +591,28 @@ public partial class MainWindow : Window
     private void ProfileListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isLoadingUi) return;
-        if (ProfileListBox.SelectedItem is GameProfile profile)
+        if (ProfileListBox.SelectedItem is not GameProfile profile)
+            return;
+        if (ReferenceEquals(profile, _selectedProfileItem))
+            return;
+
+        if (!ConfirmUnsavedChanges())
         {
-            LoadProfileToEditor(profile);
-            SetStatus($"프로필 불러옴: {profile.GameName}");
+            _isLoadingUi = true;
+            ProfileListBox.SelectedItem = _selectedProfileItem;
+            _isLoadingUi = false;
+            return;
         }
+
+        LoadProfileToEditor(profile);
+        SetStatus($"프로필 불러옴: {profile.GameName}");
     }
 
     private void NewProfileButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ConfirmUnsavedChanges())
+            return;
+
         StartNewProfile();
         GameNameTextBox.Focus();
         SetStatus("새 프로필 작성 중");
@@ -580,6 +682,16 @@ public partial class MainWindow : Window
 
                 if (choice == MessageBoxResult.Yes)
                 {
+                    if (!ConfirmUnsavedChanges())
+                    {
+                        _isLoadingUi = true;
+                        SteamGamesComboBox.SelectedItem = _selectedSteamGame;
+                        if (_selectedSteamGame == null)
+                            SteamGamesComboBox.Text = string.Empty;
+                        _isLoadingUi = false;
+                        return;
+                    }
+
                     var sanitized = ProfileStorage.SanitizeProfileId(game.Name);
                     var existingProfile = _profiles.FirstOrDefault(p =>
                         (!string.IsNullOrWhiteSpace(p.SteamAppId) && p.SteamAppId == game.AppId) ||
@@ -587,7 +699,9 @@ public partial class MainWindow : Window
 
                     if (existingProfile != null)
                     {
+                        _isLoadingUi = true;
                         ProfileListBox.SelectedItem = existingProfile;
+                        _isLoadingUi = false;
                         LoadProfileToEditor(existingProfile);
                         SetStatus($"기존 '{existingProfile.GameName}' 프로필을 불러왔습니다.");
                         return;
@@ -602,6 +716,7 @@ public partial class MainWindow : Window
                     ProfileIdTextBox.Text = sanitized;
                     _isLoadingUi = false;
                     UpdateLaunchOptionOutput();
+                    SetDirty(true);
                     SetStatus($"새 프로필 작성 중: {game.Name}");
                     return;
                 }
@@ -628,6 +743,7 @@ public partial class MainWindow : Window
     private void GameNameTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_isLoadingUi) return;
+        MarkDirtyIfInteractive();
         if (!_profileIdManuallyEdited)
         {
             _isLoadingUi = true;
@@ -640,6 +756,7 @@ public partial class MainWindow : Window
     private void ProfileIdTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_isLoadingUi) return;
+        MarkDirtyIfInteractive();
         _profileIdManuallyEdited = !string.IsNullOrWhiteSpace(ProfileIdTextBox.Text);
         UpdateLaunchOptionOutput();
     }
@@ -757,6 +874,7 @@ public partial class MainWindow : Window
         OwnLauncherPanel.Visibility = HasOwnLauncherCheckBox.IsChecked == true
             ? Visibility.Visible
             : Visibility.Collapsed;
+        MarkDirtyIfInteractive();
     }
 
     private void PickRunningProcessButton_Click(object sender, RoutedEventArgs e)

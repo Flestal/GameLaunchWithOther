@@ -7,7 +7,8 @@
         MinWidth="960" MinHeight="650"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgPrimary}"
-        KeyDown="Window_KeyDown">
+        KeyDown="Window_KeyDown"
+        Closing="Window_Closing">
 
     <Grid>
         <Grid.RowDefinitions>
@@ -347,7 +348,8 @@
                                         <TextBox x:Name="TargetProcessTextBox"
                                                  Grid.Column="1"
                                                  FontFamily="Consolas, Malgun Gothic"
-                                                 ToolTip="예: Warframe.x64.exe"/>
+                                                 ToolTip="예: Warframe.x64.exe"
+                                                 TextChanged="EditorField_Changed"/>
                                         <Button Grid.Column="2" Content="실행 중 선택..." Margin="8,0,0,0" Click="PickRunningProcessButton_Click"/>
                                         <Button Grid.Column="3" Content=".exe 선택..." Margin="6,0,0,0" Click="PickTargetExeButton_Click"/>
                                     </Grid>
@@ -360,15 +362,19 @@
                                         </Grid.ColumnDefinitions>
                                         <CheckBox x:Name="LaunchWhenTargetStartsCheckBox"
                                                   Content="런처 실행 시가 아니라 본게임이 실제로 켜질 때 보조 프로그램 실행"
-                                                  VerticalAlignment="Center"/>
+                                                  VerticalAlignment="Center"
+                                                  Checked="EditorField_Changed"
+                                                  Unchecked="EditorField_Changed"/>
                                         <TextBlock Grid.Column="1" Text="런처 종료 후 대기(초):" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" Margin="16,0,8,0"/>
-                                        <TextBox x:Name="GraceSecondsTextBox" Grid.Column="2" Text="25" HorizontalContentAlignment="Center"/>
+                                        <TextBox x:Name="GraceSecondsTextBox" Grid.Column="2" Text="25" HorizontalContentAlignment="Center" TextChanged="EditorField_Changed"/>
                                     </Grid>
 
                                     <CheckBox x:Name="WaitWhileLauncherAliveCheckBox"
                                               IsChecked="True"
                                               Content="런처가 열려 있는 동안 본게임 종료 무시 (업데이트·최적화 중 일시 실행 대응, 본게임 종료 후에도 런처가 남는 게임은 해제)"
-                                              VerticalAlignment="Center"/>
+                                              VerticalAlignment="Center"
+                                              Checked="EditorField_Changed"
+                                              Unchecked="EditorField_Changed"/>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
