@@ -132,6 +132,7 @@ public partial class MainWindow : Window
             LaunchWhenTargetStartsCheckBox.IsChecked = false;
             WaitWhileLauncherAliveCheckBox.IsChecked = true;
             GraceSecondsTextBox.Text = "25";
+            CloseGraceSecondsTextBox.Text = "5";
             ExistingOptionsTextBox.Text = string.Empty;
 
             _companions.Clear();
@@ -164,6 +165,7 @@ public partial class MainWindow : Window
             LaunchWhenTargetStartsCheckBox.IsChecked = profile.LaunchCompanionsWhenTargetStarts;
             WaitWhileLauncherAliveCheckBox.IsChecked = profile.WaitWhileLauncherAlive;
             GraceSecondsTextBox.Text = (profile.LauncherGraceSeconds > 0 ? profile.LauncherGraceSeconds : 25).ToString();
+            CloseGraceSecondsTextBox.Text = (profile.CloseGraceSeconds > 0 ? profile.CloseGraceSeconds : 5).ToString();
 
             // Existing launch options are intentionally NOT stored in JSON.
             ExistingOptionsTextBox.Text = string.Empty;
@@ -471,6 +473,8 @@ public partial class MainWindow : Window
 
         if (!int.TryParse(GraceSecondsTextBox.Text.Trim(), out int graceSec) || graceSec < 3)
             graceSec = 25;
+        if (!int.TryParse(CloseGraceSecondsTextBox.Text.Trim(), out int closeGraceSec) || closeGraceSec < 1)
+            closeGraceSec = 5;
 
         var profile = new GameProfile
         {
@@ -483,6 +487,7 @@ public partial class MainWindow : Window
             LaunchCompanionsWhenTargetStarts = LaunchWhenTargetStartsCheckBox.IsChecked == true,
             WaitWhileLauncherAlive = WaitWhileLauncherAliveCheckBox.IsChecked == true,
             LauncherGraceSeconds = Math.Clamp(graceSec, 3, 600),
+            CloseGraceSeconds = Math.Clamp(closeGraceSec, 1, 60),
             Companions = _companions.ToList()
         };
 

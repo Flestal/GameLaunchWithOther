@@ -89,6 +89,7 @@ struct StateEntry {
     created: u64,
     exe: String,
     owners: Vec<OwnerRef>,
+    closing: bool,
 }
 
 struct Logger {
@@ -200,6 +201,28 @@ fn spawn_game_process(
     }
 }
 
+type CompanionLaunchHandle = thread::JoinHandle<(Vec<LaunchedCompanion>, HashSet<String>)>;
+
+fn spawn_companions_async(
+    runner_dir: &Path,
+    companions: &[CompanionApp],
+) -> CompanionLaunchHandle {
+    let dir = runner_dir.to_path_buf();
+    let apps = companions.to_vec();
+    thread::spawn(move || {
+        let log = Logger::new(&dir);
+        launch_companions(&dir, &apps, &log)
+    })
+}
+
+fn collect_companions_handle(
+    handle: Option<CompanionLaunchHandle>,
+) -> (Vec<LaunchedCompanion>, HashSet<String>) {
+    handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (Vec::new(), HashSet::new()))
+}
+
 fn run_direct_game(
     runner_dir: &Path,
     profile: &GameProfile,
@@ -207,7 +230,8 @@ fn run_direct_game(
     game_args: &[OsString],
     logger: &Logger,
 ) {
-    let (mut launched, skipped_running) = launch_companions(runner_dir, &profile.companions, logger);
+    // Launch companions asynchronously so a UAC prompt on an elevated companion never blocks starting the game.
+    let companion_handle = Some(spawn_companions_async(runner_dir, &profile.companions));
 
     logger.log(&format!(
         "Launching direct game: {}",
@@ -231,8 +255,10 @@ fn run_direct_game(
     };
 
     let mut quick_exit = false;
+    let mut game_pid: Option<u32> = None;
+    let mut elapsed = Duration::ZERO;
     if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
-        let game_pid = proc.pid();
+        game_pid = proc.pid();
         let started_at = Instant::now();
         proc.wait();
 
@@ -265,17 +291,42 @@ fn run_direct_game(
             }
         }
 
-        let elapsed = started_at.elapsed();
+        elapsed = started_at.elapsed();
         logger.log(&format!(
             "Direct game exited after {:.1}s.",
             elapsed.as_secs_f64()
         ));
-        if elapsed < Duration::from_secs(10) {
-            quick_exit = true;
-            logger.log("Direct game exited within 10s; recording quickExit hint (may use a launcher/wrapper).");
-        } else if let Some(folder) = extract_game_folder_hint(&game_exe_str) {
+    }
+
+    let (mut launched, skipped_running) = collect_companions_handle(companion_handle);
+
+    if elapsed < Duration::from_secs(10) && game_pid.is_some() {
+        quick_exit = true;
+        logger.log("Direct game exited within 10s; recording quickExit hint (may use a launcher/wrapper).");
+    } else if game_pid.is_some() {
+        if let Some(folder) = extract_game_folder_hint(&game_exe_str) {
             let needle = format!("\\{folder}\\");
-            if win32::has_other_exe_in_folder(&needle, game_pid, &game_exe_lower) {
+            // Exclude the game itself AND any companions we launched (e.g. mod tools living inside the game folder).
+            let mut exclude_pids = HashSet::new();
+            let mut exclude_exes = HashSet::new();
+            if let Some(gp) = game_pid {
+                exclude_pids.insert(gp);
+            }
+            if !game_exe_lower.is_empty() {
+                exclude_exes.insert(game_exe_lower.clone());
+            }
+            for comp in &launched {
+                if let Some(p) = comp.spawned_proc.as_ref().and_then(|pr| pr.pid()) {
+                    exclude_pids.insert(p);
+                }
+                for &(p, _) in &comp.reclaimed_pids {
+                    exclude_pids.insert(p);
+                }
+                if !comp.track_exe_name.is_empty() {
+                    exclude_exes.insert(comp.track_exe_name.to_ascii_lowercase());
+                }
+            }
+            if win32::has_other_exe_in_folder(&needle, &exclude_pids, &exclude_exes) {
                 quick_exit = true;
                 logger.log(&format!(
                     "Another .exe under game folder '{folder}' is running after direct game exited; recording quickExit hint."
@@ -287,6 +338,7 @@ fn run_direct_game(
     close_launched_companions(
         runner_dir,
         &profile.profile_id,
+        profile.close_grace_seconds,
         &mut launched,
         &skipped_running,
         quick_exit,
@@ -403,14 +455,11 @@ fn run_with_own_launcher(
     let target_exe = profile.target_process_name.trim();
     let has_target = !target_exe.is_empty();
 
-    let mut launched: Vec<LaunchedCompanion> = Vec::new();
-    let mut skipped_running: HashSet<String> = HashSet::new();
+    let mut companion_handle: Option<CompanionLaunchHandle> = None;
     let mut companions_launched = false;
 
     if !has_target || !profile.launch_companions_when_target_starts {
-        let (l, s) = launch_companions(runner_dir, &profile.companions, logger);
-        launched = l;
-        skipped_running = s;
+        companion_handle = Some(spawn_companions_async(runner_dir, &profile.companions));
         companions_launched = true;
     }
 
@@ -449,9 +498,11 @@ fn run_with_own_launcher(
 
     let spawn_time = Instant::now();
     let Some(mut launcher_proc) = spawn_game_process(game_exe, game_args, logger) else {
+        let (mut launched, skipped_running) = collect_companions_handle(companion_handle);
         close_launched_companions(
             runner_dir,
             &profile.profile_id,
+            profile.close_grace_seconds,
             &mut launched,
             &skipped_running,
             false,
@@ -463,6 +514,7 @@ fn run_with_own_launcher(
     if !has_target {
         logger.log("No targetProcessName configured for own-launcher game; skipping auto-close.");
         launcher_proc.wait();
+        let _ = collect_companions_handle(companion_handle);
         return;
     }
 
@@ -532,9 +584,7 @@ fn run_with_own_launcher(
         }
 
         if !companions_launched && profile.launch_companions_when_target_starts {
-            let (l, s) = launch_companions(runner_dir, &profile.companions, logger);
-            launched = l;
-            skipped_running = s;
+            companion_handle = Some(spawn_companions_async(runner_dir, &profile.companions));
             companions_launched = true;
         }
 
@@ -566,9 +616,11 @@ fn run_with_own_launcher(
         break;
     }
 
+    let (mut launched, skipped_running) = collect_companions_handle(companion_handle);
     close_launched_companions(
         runner_dir,
         &profile.profile_id,
+        profile.close_grace_seconds,
         &mut launched,
         &skipped_running,
         false,
@@ -647,7 +699,7 @@ fn launch_companions(
             file_exe_name.clone()
         };
 
-        let preexisting: HashSet<u32> = if track_exe_name.to_ascii_lowercase().ends_with(".exe") {
+        let mut preexisting: HashSet<u32> = if track_exe_name.to_ascii_lowercase().ends_with(".exe") {
             win32::find_processes_by_name(&track_exe_name)
                 .into_iter()
                 .collect()
@@ -658,6 +710,7 @@ fn launch_companions(
         if app.skip_if_running && !preexisting.is_empty() {
             // Hold the state mutex ONLY for the brief read-modify-write of runner_state.json.
             let mut reclaimed: Vec<(u32, u64)> = Vec::new();
+            let mut closing_wait_pids: Vec<(u32, u64)> = Vec::new();
             let mut shared_with_active_runner = false;
             {
                 let _lock = win32::lock_state_mutex();
@@ -670,6 +723,12 @@ fn launch_companions(
                             .iter_mut()
                             .find(|e| e.pid == pid && e.created == ct)
                         {
+                            if entry.closing {
+                                // Another runner is actively closing this companion right now; wait for it to finish
+                                // instead of skipping and watching it vanish a second later.
+                                closing_wait_pids.push((pid, ct));
+                                continue;
+                            }
                             prune_dead_owners(&mut entry.owners);
                             if has_other_live_owner(entry, my_pid, my_created) {
                                 shared_with_active_runner = true;
@@ -686,7 +745,39 @@ fn launch_companions(
                 }
             }
 
-            if !reclaimed.is_empty() {
+            if !closing_wait_pids.is_empty() && reclaimed.is_empty() {
+                logger.log(&format!(
+                    "Companion '{}' (pids={:?}) is currently closing from a previous game; waiting up to 12s before launching fresh.",
+                    app.name,
+                    closing_wait_pids.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+                ));
+                let wait_deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < wait_deadline {
+                    if !closing_wait_pids
+                        .iter()
+                        .any(|&(p, ct)| is_pid_same_instance(p, ct))
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                for (p, ct) in closing_wait_pids {
+                    if !is_pid_same_instance(p, ct) {
+                        preexisting.remove(&p);
+                    }
+                }
+                // If all closing PIDs exited and nothing else is running, fall through to launch fresh!
+                if preexisting.is_empty() {
+                    // Proceed directly to launch below
+                } else {
+                    logger.log(&format!(
+                        "Skipping companion '{}' (track='{}'): still running after waiting for previous close.",
+                        app.name, track_exe_name
+                    ));
+                    skipped_running.insert(app.name.clone());
+                    continue;
+                }
+            } else if !reclaimed.is_empty() {
                 if shared_with_active_runner {
                     logger.log(&format!(
                         "Shared active companion '{}' with another running game (pids={:?}, track='{}', close_on_exit={}, force_terminate={}).",
@@ -717,14 +808,14 @@ fn launch_companions(
                     force_terminate: app.force_terminate,
                 });
                 continue;
+            } else {
+                logger.log(&format!(
+                    "Skipping companion '{}' (track='{}'): already running (user-started).",
+                    app.name, track_exe_name
+                ));
+                skipped_running.insert(app.name.clone());
+                continue;
             }
-
-            logger.log(&format!(
-                "Skipping companion '{}' (track='{}'): already running (user-started).",
-                app.name, track_exe_name
-            ));
-            skipped_running.insert(app.name.clone());
-            continue;
         }
 
         let working_dir = if !app.working_directory.trim().is_empty()
@@ -891,6 +982,7 @@ fn is_pid_same_instance(pid: u32, expected_created: u64) -> bool {
 fn close_launched_companions(
     runner_dir: &Path,
     profile_id: &str,
+    close_grace_seconds: u64,
     launched: &mut [LaunchedCompanion],
     skipped_running: &HashSet<String>,
     quick_exit: bool,
@@ -1071,12 +1163,28 @@ fn close_launched_companions(
         return;
     }
 
+    // Mark all PIDs we are about to close as `closing: true` in runner_state.json so any game
+    // launched during the graceful wait knows to wait for them to finish closing before launching fresh.
+    {
+        let _lock = win32::lock_state_mutex();
+        let mut s = load_and_prune_state(runner_dir);
+        let mut changed = false;
+        for entry in &mut s {
+            if all_wm_close_pids.contains(&entry.pid) && !entry.closing {
+                entry.closing = true;
+                changed = true;
+            }
+        }
+        if changed {
+            save_state(runner_dir, &s, logger);
+        }
+    }
+
     // Step 1: Send WM_CLOSE to visible windows first (falling back to hidden windows only if none are visible).
     win32::post_wm_close_visible_first(&all_wm_close_pids);
 
-    // Step 2: Wait up to 10 seconds across all targets in parallel for graceful exit.
-    // Exits immediately once all processes close, while giving slow-saving apps (e.g. OBS) time to finish.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Step 2: Wait up to `close_grace_seconds` (default 5s, configurable per profile) across all targets.
+    let deadline = Instant::now() + Duration::from_secs(close_grace_seconds.clamp(1, 60));
     loop {
         let any_alive = targets.iter().any(|t| match t {
             CloseTarget::DirectHandle { companion_idx, .. } => launched[*companion_idx]
@@ -1184,11 +1292,17 @@ fn close_launched_companions(
                                 closed_pids.insert(pid);
                             }
                             Err(err) => {
-                                logger.log(&format!(
-                                    "Failed to terminate reclaimed '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
-                                ));
-                                any_failed = true;
-                                surviving_for_state.push((pid, track_exe.clone()));
+                                if !is_pid_same_instance(pid, ct) {
+                                    // Process exited right as we terminated a sibling PID (e.g. err=87)
+                                    logger.log(&format!("Reclaimed '{name}' (PID {pid}) already exited while closing."));
+                                    closed_pids.insert(pid);
+                                } else {
+                                    logger.log(&format!(
+                                        "Failed to terminate reclaimed '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
+                                    ));
+                                    any_failed = true;
+                                    surviving_for_state.push((pid, track_exe.clone()));
+                                }
                             }
                         }
                     }
@@ -1232,11 +1346,17 @@ fn close_launched_companions(
                                 closed_pids.insert(pid);
                             }
                             Err(err) => {
-                                logger.log(&format!(
-                                    "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
-                                ));
-                                any_failed = true;
-                                surviving_for_state.push((pid, track_exe.clone()));
+                                if !win32::is_pid_alive(pid) {
+                                    // Sibling process already exited when another process in the group closed (e.g. err=87)
+                                    logger.log(&format!("'{name}' (PID {pid}) already exited while closing sibling process."));
+                                    closed_pids.insert(pid);
+                                } else {
+                                    logger.log(&format!(
+                                        "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
+                                    ));
+                                    any_failed = true;
+                                    surviving_for_state.push((pid, track_exe.clone()));
+                                }
                             }
                         }
                     }
@@ -1258,6 +1378,9 @@ fn close_launched_companions(
             e.owners
                 .retain(|o| !(o.pid == my_pid && o.created == my_created));
             prune_dead_owners(&mut e.owners);
+            if all_wm_close_pids.contains(&e.pid) {
+                e.closing = false;
+            }
         }
         for (pid, exe) in surviving_for_state {
             if let Some(ct) = win32::get_process_creation_time(pid) {
@@ -1359,12 +1482,18 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                 add_owner(&mut owners, opid, ocreated);
             }
 
+            let closing = obj
+                .get("closing")
+                .and_then(json::JsonValue::as_bool)
+                .unwrap_or(false);
+
             if pid != 0 && created != 0 {
                 entries.push(StateEntry {
                     pid,
                     created,
                     exe,
                     owners,
+                    closing,
                 });
             }
         }
@@ -1376,10 +1505,11 @@ fn serialize_state_json(entries: &[StateEntry]) -> String {
     let mut out = String::from("[\n");
     for (i, e) in entries.iter().enumerate() {
         out.push_str(&format!(
-            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"owners\": [",
+            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"closing\": {}, \"owners\": [",
             e.pid,
             e.created,
-            escape_json_str(&e.exe)
+            escape_json_str(&e.exe),
+            if e.closing { "true" } else { "false" }
         ));
         for (j, o) in e.owners.iter().enumerate() {
             if j > 0 {
@@ -1410,6 +1540,7 @@ fn record_state_entry(
         .find(|e| e.pid == pid && e.created == created)
     {
         add_owner(&mut existing.owners, owner_pid, owner_created);
+        existing.closing = false;
     } else {
         let mut owners = Vec::new();
         add_owner(&mut owners, owner_pid, owner_created);
@@ -1418,6 +1549,7 @@ fn record_state_entry(
             created,
             exe: exe.to_string(),
             owners,
+            closing: false,
         });
     }
 }
@@ -1675,6 +1807,7 @@ mod tests {
             pid: 4242,
             created: 134_112_345_678_901_234,
             exe: "Theoros.exe".to_string(),
+            closing: true,
             owners: vec![
                 OwnerRef {
                     pid: 9001,

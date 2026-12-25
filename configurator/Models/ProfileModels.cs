@@ -94,6 +94,7 @@ public class GameProfile
     public bool LaunchCompanionsWhenTargetStarts { get; set; }
     public bool WaitWhileLauncherAlive { get; set; } = true;
     public int LauncherGraceSeconds { get; set; } = 25;
+    public int CloseGraceSeconds { get; set; } = 5;
     public List<CompanionApp> Companions { get; set; } = new();
 }
 

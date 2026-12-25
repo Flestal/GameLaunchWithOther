@@ -241,6 +241,9 @@ pub struct OwnedProcess {
     pid: Option<u32>,
 }
 
+// Win32 process HANDLEs are process-wide kernel handles and safe to transfer across threads.
+unsafe impl Send for OwnedProcess {}
+
 impl OwnedProcess {
     pub fn pid(&self) -> Option<u32> {
         self.pid
@@ -358,22 +361,22 @@ pub fn is_pid_running_with_creation_time(pid: u32, expected_created: u64) -> boo
     get_process_creation_time(pid) == Some(expected_created) && is_pid_alive(pid)
 }
 
-/// Returns `true` if any currently running `.exe` (other than `exclude_pid` / `exclude_exe_lower` / self)
-/// has an image path containing `folder_needle_lower` (e.g. `\warframe\`).
+/// Returns `true` if any currently running `.exe` (excluding `exclude_pids`, `exclude_exes_lower`,
+/// and self) has an image path containing `folder_needle_lower` (e.g. `\warframe\`).
 pub fn has_other_exe_in_folder(
     folder_needle_lower: &str,
-    exclude_pid: Option<u32>,
-    exclude_exe_lower: &str,
+    exclude_pids: &HashSet<u32>,
+    exclude_exes_lower: &HashSet<String>,
 ) -> bool {
     if folder_needle_lower.is_empty() {
         return false;
     }
     let self_pid = std::process::id();
     for entry in snapshot_processes() {
-        if entry.pid == self_pid || Some(entry.pid) == exclude_pid {
+        if entry.pid == self_pid || exclude_pids.contains(&entry.pid) {
             continue;
         }
-        if !entry.exe_lower.ends_with(".exe") || entry.exe_lower == exclude_exe_lower {
+        if !entry.exe_lower.ends_with(".exe") || exclude_exes_lower.contains(&entry.exe_lower) {
             continue;
         }
         if let Some(img) = get_process_image_path(entry.pid) {

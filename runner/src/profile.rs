@@ -25,6 +25,7 @@ pub struct GameProfile {
     pub launch_companions_when_target_starts: bool,
     pub wait_while_launcher_alive: bool,
     pub launcher_grace_seconds: u64,
+    pub close_grace_seconds: u64,
     pub companions: Vec<CompanionApp>,
 }
 
@@ -114,6 +115,12 @@ impl GameProfile {
             .unwrap_or(25)
             .clamp(3, 600);
 
+        let close_grace = obj
+            .get("closeGraceSeconds")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 60);
+
         Ok(GameProfile {
             profile_id: get_str("profileId"),
             game_name: get_str("gameName"),
@@ -125,6 +132,7 @@ impl GameProfile {
             ),
             wait_while_launcher_alive: get_bool("waitWhileLauncherAlive", true),
             launcher_grace_seconds: grace,
+            close_grace_seconds: close_grace,
             companions,
         })
     }
@@ -199,6 +207,7 @@ mod tests {
         assert!(p.launch_companions_when_target_starts);
         assert!(p.wait_while_launcher_alive);
         assert_eq!(p.launcher_grace_seconds, 30);
+        assert_eq!(p.close_grace_seconds, 5);
         assert_eq!(p.companions.len(), 2);
         assert_eq!(p.companions[0].process_name, "Discord.exe");
         assert!(p.companions[0].force_terminate);

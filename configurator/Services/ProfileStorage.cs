@@ -76,6 +76,10 @@ public static class ProfileStorage
             profile.LauncherGraceSeconds = 3;
         if (profile.LauncherGraceSeconds > 600)
             profile.LauncherGraceSeconds = 600;
+        if (profile.CloseGraceSeconds < 1)
+            profile.CloseGraceSeconds = 1;
+        if (profile.CloseGraceSeconds > 60)
+            profile.CloseGraceSeconds = 60;
 
         var path = GetProfilePath(baseDir, profile.ProfileId);
         var tmpPath = path + ".tmp";
