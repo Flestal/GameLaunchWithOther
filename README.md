@@ -11,9 +11,10 @@
 
 ```text
 GameLaunchWithOther/
+├── assets/         # 앱 아이콘 (app.ico)
 ├── runner/         # Rust 숨김 런처 소스 (외부 crate 의존성 없음)
-├── configurator/   # C# WPF 설정기 소스 (.NET 9 Windows, 외부 NuGet 없음)
-├── dist/           # 빌드 완료된 실행 폴더 (통째로 원하는 경로에 복사해 사용 가능)
+├── configurator/   # C# WPF 설정기 소스 (.NET 10 Windows, 단일 실행 파일, 외부 NuGet 없음)
+├── dist/           # 빌드 완료된 실행 폴더 (exe 2개만 원하는 폴더로 복사해 사용)
 │   ├── runner.exe
 │   ├── GameLaunchWithOther.exe
 │   └── profiles/   # 게임별 설정 JSON 저장 위치
@@ -22,7 +23,7 @@ GameLaunchWithOther/
 
 ## 사용 방법
 
-1. `dist/` 폴더를 원하는 위치(예: `E:\SteamLibrary\Autorun`)에 통째로 복사하거나 그대로 두고 `GameLaunchWithOther.exe`를 실행합니다.
+1. [Releases](https://github.com/Flestal/GameLaunchWithOther/releases)에서 `GameLaunchWithOther.exe`, `runner.exe` 두 파일만 받아 원하는 폴더(예: `E:\SteamLibrary\Autorun`)에 함께 두고 `GameLaunchWithOther.exe`를 실행합니다. *(※ 설정기 실행에는 .NET 10 Desktop Runtime이 필요합니다.)*
 2. **1. 연결할 게임**에서 스팀 설치 게임을 선택하거나 이름을 입력합니다.
 3. **2. 동시 실행 프로그램** 영역에 실행할 프로그램(`.exe` 또는 바탕화면 `.lnk` 바로가기)을 여러 개 드래그&드롭합니다.
 4. **3. 게임 실행 방식**에서 워프레임 같은 자체 런처 게임이라면 체크박스를 켜고 본게임 프로세스명(예: `Warframe.x64.exe`)을 지정합니다.

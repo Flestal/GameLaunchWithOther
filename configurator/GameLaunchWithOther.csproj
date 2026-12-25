@@ -9,6 +9,15 @@
     <AssemblyName>GameLaunchWithOther</AssemblyName>
     <RootNamespace>GameLaunchWithOther</RootNamespace>
     <Version>1.0.0</Version>
+    <ApplicationIcon>..\assets\app.ico</ApplicationIcon>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\assets\app.ico" Link="app.ico" />
+  </ItemGroup>
 
 </Project>

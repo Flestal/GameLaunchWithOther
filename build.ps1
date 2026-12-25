@@ -18,14 +18,13 @@ function Initialize-MsvcEnv {
     $msvcDir = $null
     foreach ($vsRoot in $vsRoots) {
         if (-not (Test-Path $vsRoot)) { continue }
-        $candidates = Get-ChildItem $vsRoot -Recurse -Filter 'msvcrt.lib' -Depth 7 -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -like '*\lib\x64\msvcrt.lib' } |
+        $msvcDirs = Get-ChildItem -Path "$vsRoot\*\*\VC\Tools\MSVC\*" -Directory -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending
-        foreach ($cand in $candidates) {
-            $verRoot = Split-Path (Split-Path (Split-Path $cand.FullName -Parent) -Parent) -Parent
-            $linkPath = Join-Path $verRoot 'bin\Hostx64\x64\link.exe'
-            if (Test-Path $linkPath) {
-                $msvcDir = $verRoot
+        foreach ($dir in $msvcDirs) {
+            $libFile = Join-Path $dir.FullName 'lib\x64\msvcrt.lib'
+            $linkPath = Join-Path $dir.FullName 'bin\Hostx64\x64\link.exe'
+            if ((Test-Path $libFile) -and (Test-Path $linkPath)) {
+                $msvcDir = $dir.FullName
                 break
             }
         }
@@ -60,30 +59,15 @@ try {
     Pop-Location
 }
 
-Write-Host '=== 2. Building C# WPF configurator (release) ==='
+Write-Host '=== 2. Building C# WPF configurator (single-file release) ==='
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+# Clean previous loose build files in dist/ while preserving profiles/
+Get-ChildItem $DistDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
 Push-Location $ConfigDir
 try {
-    $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-    $env:DOTNET_NOLOGO = '1'
-    $nugetCfg = Join-Path $env:APPDATA 'NuGet\NuGet.Config'
-    $tmpDotnet = $null
-    try {
-        if (Test-Path $nugetCfg) { [void](Get-Content $nugetCfg -TotalCount 1 -ErrorAction Stop) }
-    } catch {
-        $tmpDotnet = Join-Path $Root '.build_tmp'
-        New-Item -ItemType Directory -Path $tmpDotnet -Force | Out-Null
-        $env:APPDATA = $tmpDotnet
-        $env:NUGET_PACKAGES = Join-Path $tmpDotnet 'pkgs'
-        $env:DOTNET_CLI_HOME = $tmpDotnet
-    }
-    try {
-        dotnet publish -c Release -o $DistDir --no-self-contained -p:RestoreConfigFile=nuget.config
-        if ($LASTEXITCODE -ne 0) { throw 'C# publish failed' }
-    } finally {
-        if ($tmpDotnet -and (Test-Path $tmpDotnet)) {
-            Remove-Item $tmpDotnet -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    dotnet publish -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o $DistDir
+    if ($LASTEXITCODE -ne 0) { throw 'C# publish failed' }
 } finally {
     Pop-Location
 }
