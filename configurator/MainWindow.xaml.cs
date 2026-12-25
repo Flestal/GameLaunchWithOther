@@ -368,7 +368,9 @@ public partial class MainWindow : Window
                 continue;
 
             var app = ShortcutResolver.CreateFromDroppedPath(rawPath);
-            if (_companions.Any(c => c.Path.Equals(app.Path, StringComparison.OrdinalIgnoreCase)))
+            if (_companions.Any(c =>
+                    c.Path.Equals(app.Path, StringComparison.OrdinalIgnoreCase) &&
+                    c.Arguments.Trim().Equals(app.Arguments.Trim(), StringComparison.OrdinalIgnoreCase)))
                 continue;
 
             _companions.Add(app);

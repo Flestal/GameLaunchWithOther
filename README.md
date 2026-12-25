@@ -37,6 +37,10 @@ GameLaunchWithOther/
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
+## 보안 / 백신 오탐 안내
+
+`runner.exe`는 보조 프로그램이 스팀 프로세스 트리(Job Object)에 묶여 게임 종료 후에도 스팀이 "실행 중" 상태에 머무는 문제를 막기 위해, Win32 `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` API로 보조 앱의 부모 프로세스를 `explorer.exe`로 지정해 실행합니다. 코드 서명이 없는 배포 바이너리에서 이 API를 사용하면 일부 백신 프로그램이 오탐(False Positive)으로 감지할 수 있습니다. 의심스러운 경우 위 `build.ps1` 스크립트로 소스 코드에서 직접 빌드해 사용하실 수 있습니다.
+
 ## 라이선스
 
 [MIT License](LICENSE)

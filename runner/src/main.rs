@@ -70,8 +70,8 @@ struct LaunchedCompanion {
     explicit_process_name: bool,
     /// Retains the OS process handle while the game runs so Windows cannot recycle this PID.
     spawned_proc: Option<GameProcess>,
-    /// PIDs reclaimed from a previous run via `runner_state.json` (PID + creation_time match).
-    reclaimed_pids: Vec<u32>,
+    /// `(pid, creation_time)` pairs reclaimed from a previous run via `runner_state.json`.
+    reclaimed_pids: Vec<(u32, u64)>,
     preexisting_pids: HashSet<u32>,
     close_on_exit: bool,
     force_terminate: bool,
@@ -82,6 +82,8 @@ struct StateEntry {
     pid: u32,
     created: u64,
     exe: String,
+    owner_pid: u32,
+    owner_created: u64,
 }
 
 struct Logger {
@@ -470,6 +472,7 @@ fn launch_companions(
 ) -> (Vec<LaunchedCompanion>, HashSet<String>) {
     let mut launched = Vec::new();
     let mut skipped_running = HashSet::new();
+    let (my_pid, my_created) = current_runner_identity();
     let mut state_entries = load_and_prune_state(runner_dir);
     let mut state_changed = false;
 
@@ -501,23 +504,36 @@ fn launch_companions(
 
         if app.skip_if_running && !preexisting.is_empty() {
             // Check if any already-running PID matches an instance previously launched by runner.exe
-            // (exact PID + FILETIME creation timestamp match). If so, reclaim it for shutdown tracking!
-            let reclaimed: Vec<u32> = preexisting
-                .iter()
-                .copied()
-                .filter(|&pid| {
-                    win32::get_process_creation_time(pid).is_some_and(|ct| {
-                        state_entries
-                            .iter()
-                            .any(|e| e.pid == pid && e.created == ct)
-                    })
-                })
-                .collect();
+            // whose owning runner has already exited (so two simultaneous games don't steal each other's apps).
+            let mut reclaimed: Vec<(u32, u64)> = Vec::new();
+            let mut owned_by_other_runner = false;
+
+            for &pid in &preexisting {
+                if let Some(ct) = win32::get_process_creation_time(pid) {
+                    if let Some(entry) = state_entries
+                        .iter_mut()
+                        .find(|e| e.pid == pid && e.created == ct)
+                    {
+                        if is_state_owner_alive(entry, my_pid, my_created) {
+                            owned_by_other_runner = true;
+                        } else {
+                            entry.owner_pid = my_pid;
+                            entry.owner_created = my_created;
+                            state_changed = true;
+                            reclaimed.push((pid, ct));
+                        }
+                    }
+                }
+            }
 
             if !reclaimed.is_empty() {
                 logger.log(&format!(
-                    "Reclaimed previously launched companion '{}' (pids={reclaimed:?}, track='{}', close_on_exit={}, force_terminate={}).",
-                    app.name, track_exe_name, app.close_on_exit, app.force_terminate
+                    "Reclaimed previously launched companion '{}' (pids={:?}, track='{}', close_on_exit={}, force_terminate={}).",
+                    app.name,
+                    reclaimed.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+                    track_exe_name,
+                    app.close_on_exit,
+                    app.force_terminate
                 ));
                 launched.push(LaunchedCompanion {
                     name: app.name.clone(),
@@ -532,10 +548,17 @@ fn launch_companions(
                 continue;
             }
 
-            logger.log(&format!(
-                "Skipping companion '{}' (track='{}'): already running (user-started).",
-                app.name, track_exe_name
-            ));
+            if owned_by_other_runner {
+                logger.log(&format!(
+                    "Skipping companion '{}' (track='{}'): currently managed by another active runner.",
+                    app.name, track_exe_name
+                ));
+            } else {
+                logger.log(&format!(
+                    "Skipping companion '{}' (track='{}'): already running (user-started).",
+                    app.name, track_exe_name
+                ));
+            }
             skipped_running.insert(app.name.clone());
             continue;
         }
@@ -596,7 +619,14 @@ fn launch_companions(
             Ok(proc) => {
                 let pid = proc.pid();
                 if let (Some(p), Some(ct)) = (pid, proc.creation_time()) {
-                    record_state_entry(&mut state_entries, p, ct, &track_exe_name);
+                    record_state_entry(
+                        &mut state_entries,
+                        p,
+                        ct,
+                        &track_exe_name,
+                        my_pid,
+                        my_created,
+                    );
                     state_changed = true;
                 }
                 logger.log(&format!(
@@ -634,12 +664,22 @@ enum CloseTarget {
         pid: u32,
         force_terminate: bool,
     },
+    /// Reclaimed `(pid, creation_time)` pairs verified right before WM_CLOSE and before TerminateProcess.
+    ReclaimedPids {
+        companion_idx: usize,
+        pids: Vec<(u32, u64)>,
+        force_terminate: bool,
+    },
     /// Newly-spawned PIDs for wrapper/stub/multi-process companions (e.g. Discord Update.exe -> Discord.exe).
     TrackedPids {
         companion_idx: usize,
         pids: Vec<u32>,
         force_terminate: bool,
     },
+}
+
+fn is_pid_same_instance(pid: u32, expected_created: u64) -> bool {
+    win32::get_process_creation_time(pid) == Some(expected_created)
 }
 
 fn close_launched_companions(
@@ -658,23 +698,25 @@ fn close_launched_companions(
             continue;
         }
 
-        // If reclaimed from a previous run via `runner_state.json`, close those reclaimed PIDs directly.
+        // If reclaimed from a previous run via `runner_state.json`, verify creation_time before queuing.
         if !item.reclaimed_pids.is_empty() {
-            let alive_reclaimed: Vec<u32> = item
+            let alive_reclaimed: Vec<(u32, u64)> = item
                 .reclaimed_pids
                 .iter()
                 .copied()
-                .filter(|&p| win32::is_pid_alive(p))
+                .filter(|&(p, ct)| is_pid_same_instance(p, ct))
                 .collect();
             if !alive_reclaimed.is_empty() {
-                for &p in &alive_reclaimed {
+                for &(p, _) in &alive_reclaimed {
                     all_wm_close_pids.insert(p);
                 }
                 logger.log(&format!(
-                    "Queued reclaimed companion '{}' (pids={alive_reclaimed:?}, force={}).",
-                    item.name, item.force_terminate
+                    "Queued reclaimed companion '{}' (pids={:?}, force={}).",
+                    item.name,
+                    alive_reclaimed.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+                    item.force_terminate
                 ));
-                targets.push(CloseTarget::TrackedPids {
+                targets.push(CloseTarget::ReclaimedPids {
                     companion_idx: idx,
                     pids: alive_reclaimed,
                     force_terminate: item.force_terminate,
@@ -777,6 +819,9 @@ fn close_launched_companions(
                 .spawned_proc
                 .as_mut()
                 .is_some_and(|p| !p.has_exited()),
+            CloseTarget::ReclaimedPids { pids, .. } => pids
+                .iter()
+                .any(|&(p, ct)| is_pid_same_instance(p, ct)),
             CloseTarget::TrackedPids { pids, .. } => pids.iter().any(|&p| win32::is_pid_alive(p)),
         });
 
@@ -834,6 +879,60 @@ fn close_launched_companions(
                     }
                 }
             }
+            CloseTarget::ReclaimedPids {
+                companion_idx,
+                pids,
+                force_terminate,
+            } => {
+                let name = launched[companion_idx].name.clone();
+                let track_exe = launched[companion_idx].track_exe_name.clone();
+                let mut remaining: Vec<(u32, u64)> = Vec::new();
+                for (pid, ct) in pids {
+                    if is_pid_same_instance(pid, ct) {
+                        remaining.push((pid, ct));
+                    } else {
+                        closed_pids.insert(pid);
+                    }
+                }
+
+                if remaining.is_empty() {
+                    logger.log(&format!("Closed reclaimed '{name}' gracefully via WM_CLOSE."));
+                } else if !force_terminate {
+                    logger.log(&format!(
+                        "Reclaimed '{name}' (PIDs {:?}) stayed running after WM_CLOSE (forceTerminate=false; likely tray app).",
+                        remaining.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+                    ));
+                    unclosed_no_force_names.push(name);
+                    for (pid, _) in remaining {
+                        surviving_for_state.push((pid, track_exe.clone()));
+                    }
+                } else {
+                    let mut any_failed = false;
+                    for (pid, ct) in remaining {
+                        // Re-verify creation_time immediately before TerminateProcess to rule out PID reuse
+                        if !is_pid_same_instance(pid, ct) {
+                            closed_pids.insert(pid);
+                            continue;
+                        }
+                        match win32::terminate_pid(pid) {
+                            Ok(()) => {
+                                logger.log(&format!("Force-terminated reclaimed '{name}' (PID {pid})."));
+                                closed_pids.insert(pid);
+                            }
+                            Err(err) => {
+                                logger.log(&format!(
+                                    "Failed to terminate reclaimed '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
+                                ));
+                                any_failed = true;
+                                surviving_for_state.push((pid, track_exe.clone()));
+                            }
+                        }
+                    }
+                    if any_failed {
+                        terminate_failed_names.push(name);
+                    }
+                }
+            }
             CloseTarget::TrackedPids {
                 companion_idx,
                 pids,
@@ -886,11 +985,19 @@ fn close_launched_companions(
     }
 
     // Record any surviving wrapped/tray PIDs into runner_state.json and prune closed/exited entries.
+    // Clear owner_pid/owner_created on entries we are releasing (since this runner is exiting now).
+    let (my_pid, my_created) = current_runner_identity();
     let mut state_entries = load_and_prune_state(runner_dir);
     state_entries.retain(|e| !closed_pids.contains(&e.pid));
+    for e in &mut state_entries {
+        if e.owner_pid == my_pid && e.owner_created == my_created {
+            e.owner_pid = 0;
+            e.owner_created = 0;
+        }
+    }
     for (pid, exe) in surviving_for_state {
         if let Some(ct) = win32::get_process_creation_time(pid) {
-            record_state_entry(&mut state_entries, pid, ct, &exe);
+            record_state_entry(&mut state_entries, pid, ct, &exe, 0, 0);
         }
     }
     save_state(runner_dir, &state_entries, logger);
@@ -904,6 +1011,22 @@ fn close_launched_companions(
         quick_exit,
         logger,
     );
+}
+
+fn current_runner_identity() -> (u32, u64) {
+    let pid = std::process::id();
+    let created = win32::get_process_creation_time(pid).unwrap_or(0);
+    (pid, created)
+}
+
+fn is_state_owner_alive(entry: &StateEntry, my_pid: u32, my_created: u64) -> bool {
+    if entry.owner_pid == 0 || entry.owner_created == 0 {
+        return false;
+    }
+    if entry.owner_pid == my_pid && entry.owner_created == my_created {
+        return false;
+    }
+    win32::get_process_creation_time(entry.owner_pid) == Some(entry.owner_created)
 }
 
 fn state_file_path(runner_dir: &Path) -> PathBuf {
@@ -931,8 +1054,23 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                 .and_then(json::JsonValue::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let owner_pid = obj
+                .get("ownerPid")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let owner_created = obj
+                .get("ownerCreated")
+                .and_then(json::JsonValue::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             if pid != 0 && created != 0 {
-                entries.push(StateEntry { pid, created, exe });
+                entries.push(StateEntry {
+                    pid,
+                    created,
+                    exe,
+                    owner_pid,
+                    owner_created,
+                });
             }
         }
     }
@@ -943,10 +1081,12 @@ fn serialize_state_json(entries: &[StateEntry]) -> String {
     let mut out = String::from("[\n");
     for (i, e) in entries.iter().enumerate() {
         out.push_str(&format!(
-            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}}}",
+            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"ownerPid\": {}, \"ownerCreated\": \"{}\"}}",
             e.pid,
             e.created,
-            escape_json_str(&e.exe)
+            escape_json_str(&e.exe),
+            e.owner_pid,
+            e.owner_created
         ));
         if i + 1 < entries.len() {
             out.push(',');
@@ -957,12 +1097,27 @@ fn serialize_state_json(entries: &[StateEntry]) -> String {
     out
 }
 
-fn record_state_entry(entries: &mut Vec<StateEntry>, pid: u32, created: u64, exe: &str) {
-    if !entries.iter().any(|e| e.pid == pid && e.created == created) {
+fn record_state_entry(
+    entries: &mut Vec<StateEntry>,
+    pid: u32,
+    created: u64,
+    exe: &str,
+    owner_pid: u32,
+    owner_created: u64,
+) {
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.pid == pid && e.created == created)
+    {
+        existing.owner_pid = owner_pid;
+        existing.owner_created = owner_created;
+    } else {
         entries.push(StateEntry {
             pid,
             created,
             exe: exe.to_string(),
+            owner_pid,
+            owner_created,
         });
     }
 }
@@ -1215,15 +1370,24 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_state_json_with_64bit_filetime() {
+    fn roundtrips_state_json_with_64bit_filetime_and_owner() {
         let entries = vec![StateEntry {
             pid: 4242,
             created: 134_112_345_678_901_234,
             exe: "Theoros.exe".to_string(),
+            owner_pid: 9001,
+            owner_created: 134_112_345_678_000_001,
         }];
         let raw = serialize_state_json(&entries);
         let parsed = parse_state_json(&raw);
         assert_eq!(parsed, entries);
+
+        // Legacy entries without owner fields parse with owner_pid=0
+        let legacy = r#"[{"pid": 100, "created": "134112345678901234", "exe": "App.exe"}]"#;
+        let parsed_legacy = parse_state_json(legacy);
+        assert_eq!(parsed_legacy.len(), 1);
+        assert_eq!(parsed_legacy[0].owner_pid, 0);
+        assert_eq!(parsed_legacy[0].owner_created, 0);
     }
 
     #[test]
