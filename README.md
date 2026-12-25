@@ -2,10 +2,10 @@
 
 스팀 게임을 실행할 때 보조 프로그램을 자동으로 함께 켜고, 게임 종료 시 깔끔하게 같이 닫아주는 도구입니다.
 
-- **숨김 런처 (`runner.exe`, Rust)**: 콘솔(`cmd`) 창이 전혀 뜨지 않는 WinExe 네이티브 바이너리(대기 중 RAM 약 1~3MB, CPU 0% 커널 대기).
+- **숨김 런처 (`runner.exe`, Rust)**: 콘솔(`cmd`) 창이 전혀 뜨지 않는 WinExe 네이티브 바이너리(대기 중 RAM 약 1~3MB, CPU 0% 커널 대기). 보조 프로그램은 `explorer.exe` 하위 프로세스로 분리 실행되어, 보조 앱이 남아 있어도 스팀이 "실행 중" 상태에 멈추지 않습니다.
 - **설정기 (`GameLaunchWithOther.exe`, C# WPF)**: 스팀 설치 게임 자동 검색, 보조 프로그램 다중 드래그&드롭(`.exe`, `.lnk` 바로가기 지원), 자체 런처 게임 본게임 프로세스 감시 설정, 스팀 실행 옵션 자동 생성/복사.
 
-> **참고:** 기존 스팀 실행 옵션은 프로필 JSON에 저장되지 않으며, 설정기에서 입력한 값이 스팀 실행 옵션 문자열의 `%command%` 뒤에만 자동으로 붙어 복사됩니다.
+> **참고:** 기존 스팀 실행 옵션은 프로필 JSON에 저장되지 않으며, 설정기에서 입력한 옵션이 `%command%` 뒤에 붙어 복사됩니다. 입력값 안에 `%command%`가 이미 포함된 경우 `%command%`의 앞·뒤 위치를 그대로 유지해 합칩니다.
 
 ## 폴더 구조
 
@@ -18,7 +18,8 @@ GameLaunchWithOther/
 │   ├── runner.exe
 │   ├── GameLaunchWithOther.exe
 │   └── profiles/   # 게임별 설정 JSON 저장 위치
-└── build.ps1       # 일괄 빌드 & dist 패키징 스크립트
+├── build.ps1       # 일괄 빌드 & dist 패키징 스크립트
+└── LICENSE         # MIT License
 ```
 
 ## 사용 방법
@@ -35,3 +36,7 @@ GameLaunchWithOther/
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+## 라이선스
+
+[MIT License](LICENSE)

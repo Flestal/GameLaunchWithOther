@@ -197,6 +197,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(profileId))
         {
             UnclosedHintBanner.Visibility = Visibility.Collapsed;
+            QuickExitHintBanner.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -204,8 +205,14 @@ public partial class MainWindow : Window
         if (!hints.TryGetValue(profileId, out var info) || info.IsEmpty)
         {
             UnclosedHintBanner.Visibility = Visibility.Collapsed;
+            QuickExitHintBanner.Visibility = Visibility.Collapsed;
             return;
         }
+
+        // Quick-exit hint (relevant only while Own Launcher is unchecked)
+        QuickExitHintBanner.Visibility = (info.QuickExit && HasOwnLauncherCheckBox.IsChecked != true)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         var stillDisabled = info.UnclosedNoForce.Where(n =>
             _companions.Any(c =>
@@ -721,6 +728,27 @@ public partial class MainWindow : Window
 
         UnclosedHintBanner.Visibility = Visibility.Collapsed;
         _currentUnclosedNames.Clear();
+    }
+
+    private void EnableOwnLauncherFromHintButton_Click(object sender, RoutedEventArgs e)
+    {
+        HasOwnLauncherCheckBox.IsChecked = true;
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (!string.IsNullOrWhiteSpace(profileId))
+            ProfileStorage.ClearQuickExitHint(_baseDir, profileId);
+
+        QuickExitHintBanner.Visibility = Visibility.Collapsed;
+        TargetProcessTextBox.Focus();
+        SetStatus("자체 런처 모드를 켰습니다. 본게임 프로세스명을 입력한 뒤 저장(Ctrl+S)하세요.");
+    }
+
+    private void DismissQuickExitHintButton_Click(object sender, RoutedEventArgs e)
+    {
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (!string.IsNullOrWhiteSpace(profileId))
+            ProfileStorage.ClearQuickExitHint(_baseDir, profileId);
+
+        QuickExitHintBanner.Visibility = Visibility.Collapsed;
     }
 
     private void HasOwnLauncherCheckBox_Changed(object sender, RoutedEventArgs e)

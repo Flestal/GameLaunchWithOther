@@ -19,14 +19,14 @@ use profile::{CompanionApp, GameProfile};
 
 enum GameProcess {
     Child(Child),
-    Shell(win32::ShellProcess),
+    Owned(win32::OwnedProcess),
 }
 
 impl GameProcess {
     fn pid(&self) -> Option<u32> {
         match self {
             GameProcess::Child(c) => Some(c.id()),
-            GameProcess::Shell(s) => s.pid(),
+            GameProcess::Owned(s) => s.pid(),
         }
     }
 
@@ -35,14 +35,14 @@ impl GameProcess {
             GameProcess::Child(c) => {
                 let _ = c.wait();
             }
-            GameProcess::Shell(s) => s.wait(),
+            GameProcess::Owned(s) => s.wait(),
         }
     }
 
     fn has_exited(&mut self) -> bool {
         match self {
             GameProcess::Child(c) => matches!(c.try_wait(), Ok(Some(_))),
-            GameProcess::Shell(s) => s.has_exited(),
+            GameProcess::Owned(s) => s.has_exited(),
         }
     }
 
@@ -52,7 +52,7 @@ impl GameProcess {
                 Ok(()) => Ok(()),
                 Err(e) => Err(e.raw_os_error().unwrap_or(5) as u32),
             },
-            GameProcess::Shell(s) => s.terminate(),
+            GameProcess::Owned(s) => s.terminate(),
         }
     }
 }
@@ -167,7 +167,7 @@ fn spawn_game_process(
             let joined_args = join_windows_args(game_args);
             let game_exe_str = game_exe.to_string_lossy();
             match win32::shell_execute_process(&game_exe_str, &joined_args, "") {
-                Ok(shell_proc) => Some(GameProcess::Shell(shell_proc)),
+                Ok(shell_proc) => Some(GameProcess::Owned(shell_proc)),
                 Err(se) => {
                     logger.log(&format!("Failed to launch game: {se}"));
                     None
@@ -191,9 +191,19 @@ fn run_direct_game(
         game_exe.to_string_lossy()
     ));
 
+    let mut quick_exit = false;
     if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
+        let started_at = Instant::now();
         proc.wait();
-        logger.log("Direct game exited.");
+        let elapsed = started_at.elapsed();
+        logger.log(&format!(
+            "Direct game exited after {:.1}s.",
+            elapsed.as_secs_f64()
+        ));
+        if elapsed < Duration::from_secs(10) {
+            quick_exit = true;
+            logger.log("Direct game exited within 10s; recording quickExit hint (may use a launcher/wrapper).");
+        }
     }
 
     close_launched_companions(
@@ -201,6 +211,7 @@ fn run_direct_game(
         &profile.profile_id,
         &mut launched,
         &skipped_running,
+        quick_exit,
         logger,
     );
 }
@@ -278,6 +289,7 @@ fn run_with_own_launcher(
             &profile.profile_id,
             &mut launched,
             &skipped_running,
+            false,
             logger,
         );
         return;
@@ -387,6 +399,7 @@ fn run_with_own_launcher(
         &profile.profile_id,
         &mut launched,
         &skipped_running,
+        false,
         logger,
     );
 }
@@ -488,27 +501,38 @@ fn launch_companions(
 
         let is_direct_exe = file_exe_name.to_ascii_lowercase().ends_with(".exe");
         let spawn_result: Result<GameProcess, String> = if is_direct_exe {
-            let mut cmd = Command::new(&app.path);
-            if !working_dir.is_empty() {
-                cmd.current_dir(&working_dir);
-            }
-            if !app.arguments.trim().is_empty() {
-                cmd.raw_arg(&app.arguments);
-            }
-            match cmd.spawn() {
-                Ok(child) => Ok(GameProcess::Child(child)),
-                Err(e) => {
+            // Launch detached under explorer.exe so companion apps are outside Steam's process tree /
+            // Job Object and never keep Steam stuck in "Running" state after the game exits.
+            match win32::spawn_detached_via_explorer(&app.path, &app.arguments, &working_dir) {
+                Ok(proc) => Ok(GameProcess::Owned(proc)),
+                Err(detached_err) => {
                     logger.log(&format!(
-                        "Direct spawn failed for '{}' ({e}); retrying via ShellExecuteExW.",
+                        "Detached launch failed for '{}' ({detached_err}); falling back to direct/shell spawn.",
                         app.name
                     ));
-                    win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
-                        .map(GameProcess::Shell)
+                    let mut cmd = Command::new(&app.path);
+                    if !working_dir.is_empty() {
+                        cmd.current_dir(&working_dir);
+                    }
+                    if !app.arguments.trim().is_empty() {
+                        cmd.raw_arg(&app.arguments);
+                    }
+                    match cmd.spawn() {
+                        Ok(child) => Ok(GameProcess::Child(child)),
+                        Err(e) => {
+                            logger.log(&format!(
+                                "Direct spawn failed for '{}' ({e}); retrying via ShellExecuteExW.",
+                                app.name
+                            ));
+                            win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
+                                .map(GameProcess::Owned)
+                        }
+                    }
                 }
             }
         } else {
             win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
-                .map(GameProcess::Shell)
+                .map(GameProcess::Owned)
         };
 
         match spawn_result {
@@ -557,6 +581,7 @@ fn close_launched_companions(
     profile_id: &str,
     launched: &mut [LaunchedCompanion],
     skipped_running: &HashSet<String>,
+    quick_exit: bool,
     logger: &Logger,
 ) {
     let mut targets: Vec<CloseTarget> = Vec::new();
@@ -572,9 +597,10 @@ fn close_launched_companions(
             .spawned_proc
             .as_mut()
             .is_some_and(|p| !p.has_exited());
+        let root_pid = item.spawned_proc.as_ref().and_then(|p| p.pid());
 
         if !item.explicit_process_name && handle_alive {
-            if let Some(pid) = item.spawned_proc.as_ref().and_then(|p| p.pid()) {
+            if let Some(pid) = root_pid {
                 all_wm_close_pids.insert(pid);
                 logger.log(&format!(
                     "Queued companion '{}' handle PID {pid} for exit (force={}).",
@@ -589,20 +615,36 @@ fn close_launched_companions(
             }
         }
 
-        // Fallback for wrapper/stub/multi-process apps (or when initial launcher stub already exited):
-        // find newly-spawned PIDs matching `track_exe_name` excluding preexisting PIDs.
+        // Wrapper/stub/multi-process matching:
+        // 1. Prefer descendants of `root_pid` (via th32ParentProcessID) so we avoid closing
+        //    unrelated instances of multi-process apps (e.g. Chrome) opened manually mid-game.
+        // 2. Fall back to newly-started PIDs matching `track_exe_name` only when no descendants exist
+        //    (e.g., stub exited and reparented the real app, like Squirrel Update.exe -> Discord.exe).
         let mut matched_pids = Vec::new();
         if handle_alive {
-            if let Some(pid) = item.spawned_proc.as_ref().and_then(|p| p.pid()) {
+            if let Some(pid) = root_pid {
                 matched_pids.push(pid);
                 all_wm_close_pids.insert(pid);
             }
         }
         if item.track_exe_name.to_ascii_lowercase().ends_with(".exe") {
-            for pid in win32::find_processes_by_name(&item.track_exe_name) {
-                if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
-                    matched_pids.push(pid);
-                    all_wm_close_pids.insert(pid);
+            let mut found_descendants = false;
+            if let Some(rpid) = root_pid {
+                let desc = win32::find_descendants_by_name(rpid, &item.track_exe_name);
+                for pid in desc {
+                    if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
+                        matched_pids.push(pid);
+                        all_wm_close_pids.insert(pid);
+                        found_descendants = true;
+                    }
+                }
+            }
+            if !found_descendants {
+                for pid in win32::find_processes_by_name(&item.track_exe_name) {
+                    if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
+                        matched_pids.push(pid);
+                        all_wm_close_pids.insert(pid);
+                    }
                 }
             }
         }
@@ -621,7 +663,15 @@ fn close_launched_companions(
     }
 
     if targets.is_empty() {
-        update_unclosed_hints(runner_dir, profile_id, &[], &[], skipped_running, logger);
+        update_unclosed_hints(
+            runner_dir,
+            profile_id,
+            &[],
+            &[],
+            skipped_running,
+            quick_exit,
+            logger,
+        );
         return;
     }
 
@@ -730,6 +780,7 @@ fn close_launched_companions(
         &unclosed_no_force_names,
         &terminate_failed_names,
         skipped_running,
+        quick_exit,
         logger,
     );
 }
@@ -738,11 +789,12 @@ fn close_launched_companions(
 struct ProfileHints {
     unclosed_no_force: Vec<String>,
     terminate_failed: Vec<String>,
+    quick_exit: bool,
 }
 
 impl ProfileHints {
     fn is_empty(&self) -> bool {
-        self.unclosed_no_force.is_empty() && self.terminate_failed.is_empty()
+        self.unclosed_no_force.is_empty() && self.terminate_failed.is_empty() && !self.quick_exit
     }
 }
 
@@ -785,6 +837,9 @@ fn parse_hints_file(raw: &str) -> BTreeMap<String, ProfileHints> {
                     }
                 }
             }
+            if let Some(qe) = hobj.get("quickExit").and_then(json::JsonValue::as_bool) {
+                entry.quick_exit = qe;
+            }
         }
         if !entry.is_empty() {
             map.insert(k.clone(), entry);
@@ -793,14 +848,14 @@ fn parse_hints_file(raw: &str) -> BTreeMap<String, ProfileHints> {
     map
 }
 
-/// Persists (or clears) companion close hints into `runner_hints.json`, distinguishing between
-/// tray apps left running with `forceTerminate=false` and elevated apps whose termination failed.
+/// Persists (or clears) companion close & quick-exit hints into `runner_hints.json`.
 fn update_unclosed_hints(
     runner_dir: &Path,
     profile_id: &str,
     unclosed_names: &[String],
     terminate_failed_names: &[String],
     skipped_running: &HashSet<String>,
+    quick_exit: bool,
     logger: &Logger,
 ) {
     if profile_id.trim().is_empty() {
@@ -812,7 +867,10 @@ fn update_unclosed_hints(
         .map(|raw| parse_hints_file(&raw))
         .unwrap_or_default();
 
-    let mut merged = ProfileHints::default();
+    let mut merged = ProfileHints {
+        quick_exit,
+        ..ProfileHints::default()
+    };
     if let Some(prev) = map.get(profile_id) {
         for name in &prev.unclosed_no_force {
             if skipped_running.iter().any(|s| s.eq_ignore_ascii_case(name)) {
@@ -895,6 +953,8 @@ fn serialize_hints_json(map: &BTreeMap<String, ProfileHints>) -> String {
         out.push_str(&format_json_str_array(&hints.unclosed_no_force));
         out.push_str(",\n    \"terminateFailed\": ");
         out.push_str(&format_json_str_array(&hints.terminate_failed));
+        out.push_str(",\n    \"quickExit\": ");
+        out.push_str(if hints.quick_exit { "true" } else { "false" });
         out.push_str("\n  }");
         if i + 1 < map.len() {
             out.push(',');
@@ -940,11 +1000,13 @@ mod tests {
             ProfileHints {
                 unclosed_no_force: vec!["TrayTool".to_string()],
                 terminate_failed: vec!["AdminTool".to_string()],
+                quick_exit: true,
             },
         );
         let serialized = serialize_hints_json(&m2);
         let parsed = parse_hints_file(&serialized);
         assert_eq!(parsed["WF"].unclosed_no_force, vec!["TrayTool"]);
         assert_eq!(parsed["WF"].terminate_failed, vec!["AdminTool"]);
+        assert!(parsed["WF"].quick_exit);
     }
 }

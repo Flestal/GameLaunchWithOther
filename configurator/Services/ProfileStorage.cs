@@ -81,13 +81,15 @@ public static class ProfileStorage
         if (File.Exists(path))
             File.Delete(path);
         ClearUnclosedHint(baseDir, profileId);
+        ClearQuickExitHint(baseDir, profileId);
     }
 
     public class ProfileHintInfo
     {
         public List<string> UnclosedNoForce { get; set; } = new();
         public List<string> TerminateFailed { get; set; } = new();
-        public bool IsEmpty => UnclosedNoForce.Count == 0 && TerminateFailed.Count == 0;
+        public bool QuickExit { get; set; }
+        public bool IsEmpty => UnclosedNoForce.Count == 0 && TerminateFailed.Count == 0 && !QuickExit;
     }
 
     public static string GetHintsPath(string baseDir)
@@ -112,7 +114,6 @@ public static class ProfileStorage
                 var info = new ProfileHintInfo();
                 if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
-                    // Legacy array format compatibility
                     foreach (var el in prop.Value.EnumerateArray())
                     {
                         var s = el.GetString();
@@ -140,6 +141,10 @@ public static class ProfileStorage
                                 info.TerminateFailed.Add(s);
                         }
                     }
+                    if (prop.Value.TryGetProperty("quickExit", out var qEl) && qEl.ValueKind == JsonValueKind.True)
+                    {
+                        info.QuickExit = true;
+                    }
                 }
 
                 if (!info.IsEmpty)
@@ -154,35 +159,57 @@ public static class ProfileStorage
         return result;
     }
 
-    public static void ClearUnclosedHint(string baseDir, string profileId)
+    public static void SaveProfileHints(string baseDir, Dictionary<string, ProfileHintInfo> hints)
     {
-        if (string.IsNullOrWhiteSpace(profileId))
-            return;
-
         var path = GetHintsPath(baseDir);
-        if (!File.Exists(path))
-            return;
-
         try
         {
-            var hints = LoadProfileHints(baseDir);
-            if (!hints.Remove(profileId))
-                return;
+            var nonEmpty = hints
+                .Where(kv => !kv.Value.IsEmpty)
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
 
-            if (hints.Count == 0)
+            if (nonEmpty.Count == 0)
             {
-                File.Delete(path);
+                if (File.Exists(path))
+                    File.Delete(path);
             }
             else
             {
-                var json = JsonSerializer.Serialize(hints, JsonOptions);
+                var json = JsonSerializer.Serialize(nonEmpty, JsonOptions);
                 File.WriteAllText(path, json, new UTF8Encoding(false));
             }
         }
         catch
         {
-            // Ignore non-fatal hint cleanup errors
+            // Ignore non-fatal hint update errors
         }
+    }
+
+    public static void ClearUnclosedHint(string baseDir, string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+            return;
+
+        var hints = LoadProfileHints(baseDir);
+        if (!hints.TryGetValue(profileId, out var info))
+            return;
+
+        info.UnclosedNoForce.Clear();
+        info.TerminateFailed.Clear();
+        SaveProfileHints(baseDir, hints);
+    }
+
+    public static void ClearQuickExitHint(string baseDir, string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+            return;
+
+        var hints = LoadProfileHints(baseDir);
+        if (!hints.TryGetValue(profileId, out var info) || !info.QuickExit)
+            return;
+
+        info.QuickExit = false;
+        SaveProfileHints(baseDir, hints);
     }
 
     public static string SanitizeProfileId(string raw)

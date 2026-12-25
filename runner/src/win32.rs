@@ -1,6 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -23,6 +23,9 @@ const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
 const SYNCHRONIZE: DWORD = 0x0010_0000;
 const PROCESS_TERMINATE: DWORD = 0x0001;
+const PROCESS_CREATE_PROCESS: DWORD = 0x0080;
+const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
+const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 const INFINITE: DWORD = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: DWORD = 0x0000_0000;
 const WM_CLOSE: UINT = 0x0010;
@@ -64,7 +67,41 @@ struct SHELLEXECUTEINFOW {
     hProcess: HANDLE,
 }
 
-type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+#[repr(C)]
+struct STARTUPINFOW {
+    cb: DWORD,
+    lpReserved: *mut u16,
+    lpDesktop: *mut u16,
+    lpTitle: *mut u16,
+    dwX: DWORD,
+    dwY: DWORD,
+    dwXSize: DWORD,
+    dwYSize: DWORD,
+    dwXCountChars: DWORD,
+    dwYCountChars: DWORD,
+    dwFillAttribute: DWORD,
+    dwFlags: DWORD,
+    wShowWindow: u16,
+    cbReserved2: u16,
+    lpReserved2: *mut u8,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
+}
+
+#[repr(C)]
+struct STARTUPINFOEXW {
+    StartupInfo: STARTUPINFOW,
+    lpAttributeList: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+struct PROCESS_INFORMATION {
+    hProcess: HANDLE,
+    hThread: HANDLE,
+    dwProcessId: DWORD,
+    dwThreadId: DWORD,
+}
 
 #[repr(C)]
 struct SYSTEMTIME {
@@ -78,6 +115,8 @@ struct SYSTEMTIME {
     wMilliseconds: u16,
 }
 
+type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
@@ -90,12 +129,41 @@ extern "system" {
     fn GetLastError() -> DWORD;
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     fn CloseHandle(hObject: HANDLE) -> BOOL;
+    fn InitializeProcThreadAttributeList(
+        lpAttributeList: *mut core::ffi::c_void,
+        dwAttributeCount: DWORD,
+        dwFlags: DWORD,
+        lpSize: *mut usize,
+    ) -> BOOL;
+    fn UpdateProcThreadAttribute(
+        lpAttributeList: *mut core::ffi::c_void,
+        dwFlags: DWORD,
+        Attribute: usize,
+        lpValue: *mut core::ffi::c_void,
+        cbSize: usize,
+        lpPreviousValue: *mut core::ffi::c_void,
+        lpReturnSize: *mut usize,
+    ) -> BOOL;
+    fn DeleteProcThreadAttributeList(lpAttributeList: *mut core::ffi::c_void);
+    fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *mut core::ffi::c_void,
+        lpThreadAttributes: *mut core::ffi::c_void,
+        bInheritHandles: BOOL,
+        dwCreationFlags: DWORD,
+        lpEnvironment: *mut core::ffi::c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *mut STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
 }
 
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
+    fn GetShellWindow() -> HWND;
     fn IsWindowVisible(hWnd: HWND) -> BOOL;
     fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: UINT) -> i32;
@@ -137,14 +205,14 @@ pub fn show_info_message(title: &str, text: &str) {
     }
 }
 
-/// Owned handle to a process spawned via `ShellExecuteExW` (supports UAC elevation).
+/// Owned handle to a Win32 process (from `CreateProcessW` or `ShellExecuteExW`).
 /// Keeping `handle` open prevents Windows from recycling this PID while we hold it.
-pub struct ShellProcess {
+pub struct OwnedProcess {
     handle: HANDLE,
     pid: Option<u32>,
 }
 
-impl ShellProcess {
+impl OwnedProcess {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -183,7 +251,7 @@ impl ShellProcess {
     }
 }
 
-impl Drop for ShellProcess {
+impl Drop for OwnedProcess {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             unsafe {
@@ -194,13 +262,135 @@ impl Drop for ShellProcess {
     }
 }
 
+/// Finds the desktop shell `explorer.exe` PID for the current user session.
+pub fn find_explorer_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetShellWindow();
+        if !hwnd.is_null() {
+            let mut pid: DWORD = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                return Some(pid);
+            }
+        }
+    }
+    find_processes_by_name("explorer.exe").into_iter().next()
+}
+
+/// Spawns an `.exe` with `explorer.exe` set as its parent via `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`.
+/// This detaches companion apps from Steam's process tree / Job Object so Steam will never stay stuck
+/// in "Running" state if a companion remains in the tray or has `closeOnExit=false`.
+/// Still returns the owned `hProcess` handle so runner.exe can reliably track and close it.
+pub fn spawn_detached_via_explorer(
+    exe_path: &str,
+    raw_args: &str,
+    working_dir: &str,
+) -> Result<OwnedProcess, String> {
+    let explorer_pid = find_explorer_pid().ok_or_else(|| "explorer.exe not found".to_string())?;
+
+    unsafe {
+        let mut h_parent = OpenProcess(PROCESS_CREATE_PROCESS, 0, explorer_pid);
+        if h_parent.is_null() {
+            let err = GetLastError();
+            return Err(format!("OpenProcess(explorer.exe, pid={explorer_pid}) failed (err={err})"));
+        }
+
+        let mut attr_size: usize = 0;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+        if attr_size == 0 {
+            let err = GetLastError();
+            CloseHandle(h_parent);
+            return Err(format!("InitializeProcThreadAttributeList size query failed (err={err})"));
+        }
+
+        // Allocate usize-aligned buffer for the proc thread attribute list
+        let word_count = (attr_size + size_of::<usize>() - 1) / size_of::<usize>();
+        let mut attr_buf: Vec<usize> = vec![0usize; word_count];
+        let attr_ptr = attr_buf.as_mut_ptr() as *mut core::ffi::c_void;
+
+        if InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) == 0 {
+            let err = GetLastError();
+            CloseHandle(h_parent);
+            return Err(format!("InitializeProcThreadAttributeList failed (err={err})"));
+        }
+
+        let update_ok = UpdateProcThreadAttribute(
+            attr_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            &mut h_parent as *mut HANDLE as *mut core::ffi::c_void,
+            size_of::<HANDLE>(),
+            null_mut(),
+            null_mut(),
+        );
+        if update_ok == 0 {
+            let err = GetLastError();
+            DeleteProcThreadAttributeList(attr_ptr);
+            CloseHandle(h_parent);
+            return Err(format!("UpdateProcThreadAttribute failed (err={err})"));
+        }
+
+        let cmdline_str = if raw_args.trim().is_empty() {
+            format!("\"{exe_path}\"")
+        } else {
+            format!("\"{exe_path}\" {raw_args}")
+        };
+        let w_app = to_wide_null(exe_path);
+        let mut w_cmd = to_wide_null(&cmdline_str);
+        let w_dir = if working_dir.trim().is_empty() {
+            None
+        } else {
+            Some(to_wide_null(working_dir))
+        };
+
+        let mut si_ex: STARTUPINFOEXW = zeroed();
+        si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as DWORD;
+        si_ex.lpAttributeList = attr_ptr;
+
+        let mut pi: PROCESS_INFORMATION = zeroed();
+        let create_ok = CreateProcessW(
+            w_app.as_ptr(),
+            w_cmd.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0, // Do NOT inherit handles from runner/Steam
+            EXTENDED_STARTUPINFO_PRESENT,
+            null_mut(),
+            w_dir.as_ref().map_or(null(), |v| v.as_ptr()),
+            &mut si_ex.StartupInfo as *mut STARTUPINFOW,
+            &mut pi,
+        );
+        let create_err = if create_ok == 0 { GetLastError() } else { 0 };
+
+        DeleteProcThreadAttributeList(attr_ptr);
+        CloseHandle(h_parent);
+
+        if create_ok == 0 {
+            return Err(format!("CreateProcessW(detached) failed (err={create_err})"));
+        }
+
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+
+        Ok(OwnedProcess {
+            handle: pi.hProcess,
+            pid: if pi.dwProcessId != 0 {
+                Some(pi.dwProcessId)
+            } else {
+                None
+            },
+        })
+    }
+}
+
 /// Launches a program via `ShellExecuteExW` (supports UAC elevation, .lnk, .bat, etc.)
 /// and retains `hProcess` so the caller can wait on or track elevated processes cleanly.
 pub fn shell_execute_process(
     file: &str,
     args: &str,
     working_dir: &str,
-) -> Result<ShellProcess, String> {
+) -> Result<OwnedProcess, String> {
     let w_file = to_wide_null(file);
     let w_args = if args.trim().is_empty() {
         None
@@ -239,25 +429,25 @@ pub fn shell_execute_process(
             None
         };
 
-        Ok(ShellProcess {
+        Ok(OwnedProcess {
             handle: info.hProcess,
             pid,
         })
     }
 }
 
-/// Returns all PIDs currently running whose executable filename matches `exe_name` (case-insensitive).
-pub fn find_processes_by_name(exe_name: &str) -> Vec<u32> {
-    let target_lower = exe_name.trim().to_ascii_lowercase();
-    if target_lower.is_empty() {
-        return Vec::new();
-    }
+struct SnapshotEntry {
+    pid: u32,
+    parent_pid: u32,
+    exe_lower: String,
+}
 
-    let mut pids = Vec::new();
+fn snapshot_processes() -> Vec<SnapshotEntry> {
+    let mut entries = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return pids;
+            return entries;
         }
 
         let mut entry: PROCESSENTRY32W = zeroed();
@@ -270,10 +460,12 @@ pub fn find_processes_by_name(exe_name: &str) -> Vec<u32> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let current = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if current.to_ascii_lowercase() == target_lower {
-                    pids.push(entry.th32ProcessID);
-                }
+                let exe_lower = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                entries.push(SnapshotEntry {
+                    pid: entry.th32ProcessID,
+                    parent_pid: entry.th32ParentProcessID,
+                    exe_lower,
+                });
                 if Process32NextW(snapshot, &mut entry) == 0 {
                     break;
                 }
@@ -281,32 +473,65 @@ pub fn find_processes_by_name(exe_name: &str) -> Vec<u32> {
         }
         CloseHandle(snapshot);
     }
-    pids
+    entries
+}
+
+/// Returns all PIDs currently running whose executable filename matches `exe_name` (case-insensitive).
+pub fn find_processes_by_name(exe_name: &str) -> Vec<u32> {
+    let target_lower = exe_name.trim().to_ascii_lowercase();
+    if target_lower.is_empty() {
+        return Vec::new();
+    }
+    snapshot_processes()
+        .into_iter()
+        .filter(|e| e.exe_lower == target_lower)
+        .map(|e| e.pid)
+        .collect()
+}
+
+/// Returns PIDs matching `exe_name` (case-insensitive) that are descendants of `root_pid`
+/// via `th32ParentProcessID`. Helps avoid closing unrelated user-opened instances of multi-process apps.
+pub fn find_descendants_by_name(root_pid: u32, exe_name: &str) -> Vec<u32> {
+    let target_lower = exe_name.trim().to_ascii_lowercase();
+    if root_pid == 0 || target_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let entries = snapshot_processes();
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
+
+    for e in entries {
+        children_by_parent.entry(e.parent_pid).or_default().push(e.pid);
+        exe_by_pid.insert(e.pid, e.exe_lower);
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut matched = Vec::new();
+
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(&curr) {
+            for &child_pid in children {
+                if visited.insert(child_pid) {
+                    if exe_by_pid.get(&child_pid).map(String::as_str) == Some(target_lower.as_str())
+                    {
+                        matched.push(child_pid);
+                    }
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+
+    matched
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as DWORD;
-        let mut alive = false;
-        if Process32FirstW(snapshot, &mut entry) != 0 {
-            loop {
-                if entry.th32ProcessID == pid {
-                    alive = true;
-                    break;
-                }
-                if Process32NextW(snapshot, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snapshot);
-        alive
-    }
+    snapshot_processes().into_iter().any(|e| e.pid == pid)
 }
 
 /// Force-terminates `pid` via `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`.

@@ -291,6 +291,31 @@
                         <StackPanel>
                             <TextBlock Text="3. 게임 실행 방식" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8"/>
 
+                            <!-- Banner when direct game exited within 10s (likely uses a wrapper/launcher) -->
+                            <Border x:Name="QuickExitHintBanner"
+                                    Visibility="Collapsed"
+                                    Background="{StaticResource WarnBg}"
+                                    BorderBrush="#7A5D24"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="지난 실행에서 게임 프로세스가 10초 안에 종료되었습니다. 자체 런처나 래퍼를 거치는 게임이라면 아래 '자체 런처를 사용하는 게임'을 체크하고 본게임 프로세스명을 지정해 보세요."
+                                               Foreground="{StaticResource WarnText}"
+                                               FontSize="12"
+                                               TextWrapping="Wrap"
+                                               VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1" Content="자체 런처 켜기" Padding="10,4" Margin="10,0,0,0" Click="EnableOwnLauncherFromHintButton_Click"/>
+                                    <Button Grid.Column="2" Content="닫기" Padding="8,4" Margin="6,0,0,0" Click="DismissQuickExitHintButton_Click"/>
+                                </Grid>
+                            </Border>
+
                             <CheckBox x:Name="HasOwnLauncherCheckBox"
                                       Content="자체 런처를 사용하는 게임 (예: 워프레임, 락스타, EA 등)"
                                       Checked="HasOwnLauncherCheckBox_Changed"
