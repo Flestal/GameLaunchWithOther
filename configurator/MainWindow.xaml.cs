@@ -38,7 +38,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        _baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        _baseDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         BaseDirTextBox.Text = _baseDir;
 
         ProfileListBox.ItemsSource = _profiles;
@@ -593,7 +593,7 @@ public partial class MainWindow : Window
 
         if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
         {
-            _baseDir = dialog.FolderName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            _baseDir = Path.TrimEndingDirectorySeparator(dialog.FolderName);
             BaseDirTextBox.Text = _baseDir;
             UpdateRunnerBanner();
             ReloadProfiles();

@@ -994,7 +994,16 @@ fn launch_companions(
                     let _lock = win32::lock_state_mutex();
                     let mut entries = load_and_prune_state(&dir_clone);
                     for (p, ct, exe, key) in newly_found {
-                        record_state_entry(&mut entries, p, ct, &exe, &key, my_pid, my_created);
+                        // Do not claim a PID already recorded under a different companion's launchKey
+                        let owned_by_other_key = entries.iter().any(|e| {
+                            e.pid == p
+                                && e.created == ct
+                                && !e.launch_key.is_empty()
+                                && e.launch_key != key
+                        });
+                        if !owned_by_other_key {
+                            record_state_entry(&mut entries, p, ct, &exe, &key, my_pid, my_created);
+                        }
                     }
                     save_state(&dir_clone, &entries, &log);
                 }
@@ -1031,6 +1040,29 @@ fn is_pid_same_instance(pid: u32, expected_created: u64) -> bool {
     win32::is_pid_running_with_creation_time(pid, expected_created)
 }
 
+fn filter_tracked_fallback_pids(
+    candidates: &[u32],
+    preexisting: &HashSet<u32>,
+    other_companion_pids: &HashSet<u32>,
+    state_entries: &[StateEntry],
+    my_launch_key: &str,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &pid in candidates {
+        if preexisting.contains(&pid) || other_companion_pids.contains(&pid) || out.contains(&pid) {
+            continue;
+        }
+        let belongs_to_other_key = state_entries.iter().any(|e| {
+            e.pid == pid && !e.launch_key.is_empty() && e.launch_key != my_launch_key
+        });
+        if belongs_to_other_key {
+            continue;
+        }
+        out.push(pid);
+    }
+    out
+}
+
 fn close_launched_companions(
     runner_dir: &Path,
     profile_id: &str,
@@ -1062,12 +1094,35 @@ fn close_launched_companions(
         })
     };
 
+    // Collect PIDs owned by each companion entry so fallback name matching for one companion
+    // can never accidentally target a sibling companion sharing the same .exe with different args.
+    let companion_owned_pids: Vec<HashSet<u32>> = launched
+        .iter()
+        .map(|item| {
+            let mut set = HashSet::new();
+            if let Some(pid) = item.spawned_proc.as_ref().and_then(|p| p.pid()) {
+                set.insert(pid);
+            }
+            for &(pid, _) in &item.reclaimed_pids {
+                set.insert(pid);
+            }
+            set
+        })
+        .collect();
+
     let mut targets: Vec<CloseTarget> = Vec::new();
     let mut all_wm_close_pids: HashSet<u32> = HashSet::new();
 
     for (idx, item) in launched.iter_mut().enumerate() {
         if !item.close_on_exit {
             continue;
+        }
+
+        let mut other_companion_pids: HashSet<u32> = HashSet::new();
+        for (other_idx, pids) in companion_owned_pids.iter().enumerate() {
+            if other_idx != idx {
+                other_companion_pids.extend(pids.iter().copied());
+            }
         }
 
         // If reclaimed/shared via `runner_state.json`, verify creation_time AND that no other active runner still owns it.
@@ -1151,16 +1206,29 @@ fn close_launched_companions(
             let mut found_descendants = false;
             if let Some(rpid) = root_pid {
                 let desc = win32::find_descendants_by_name(rpid, &item.track_exe_name);
-                for pid in desc {
-                    if !item.preexisting_pids.contains(&pid) && !candidate_pids.contains(&pid) {
+                for pid in filter_tracked_fallback_pids(
+                    &desc,
+                    &item.preexisting_pids,
+                    &other_companion_pids,
+                    &pre_close_state,
+                    &item.launch_key,
+                ) {
+                    if !candidate_pids.contains(&pid) {
                         candidate_pids.push(pid);
                         found_descendants = true;
                     }
                 }
             }
             if !found_descendants {
-                for pid in win32::find_processes_by_name(&item.track_exe_name) {
-                    if !item.preexisting_pids.contains(&pid) && !candidate_pids.contains(&pid) {
+                let by_name = win32::find_processes_by_name(&item.track_exe_name);
+                for pid in filter_tracked_fallback_pids(
+                    &by_name,
+                    &item.preexisting_pids,
+                    &other_companion_pids,
+                    &pre_close_state,
+                    &item.launch_key,
+                ) {
+                    if !candidate_pids.contains(&pid) {
                         candidate_pids.push(pid);
                     }
                 }
@@ -2071,6 +2139,33 @@ mod tests {
         assert!(launcher_paths_match(steam_wf, steam_wf));
         assert!(launcher_paths_match(steam_wf, local_wf));
         assert!(!launcher_paths_match(steam_wf, other_game));
+    }
+
+    #[test]
+    fn excludes_sibling_companion_pids_with_different_launch_key() {
+        let key_a = make_launch_key(r"C:\Tools\AutoHotkey.exe", "scriptA.ahk");
+        let key_b = make_launch_key(r"C:\Tools\AutoHotkey.exe", "scriptB.ahk");
+
+        let preexisting: HashSet<u32> = [100].into_iter().collect();
+        let other_companion_pids: HashSet<u32> = [200].into_iter().collect();
+        let state_entries = vec![StateEntry {
+            pid: 300,
+            created: 134_112_345_678_000_000,
+            exe: "AutoHotkey.exe".to_string(),
+            launch_key: key_b.clone(),
+            owners: Vec::new(),
+            closing_by: None,
+        }];
+
+        // 100=preexisting, 200=owned by sibling companion in this run, 300=different launchKey in state, 400=valid match
+        let filtered = filter_tracked_fallback_pids(
+            &[100, 200, 300, 400],
+            &preexisting,
+            &other_companion_pids,
+            &state_entries,
+            &key_a,
+        );
+        assert_eq!(filtered, vec![400]);
     }
 
     #[test]
