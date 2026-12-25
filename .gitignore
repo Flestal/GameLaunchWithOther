@@ -1,6 +1,7 @@
 # Rust build outputs
 /runner/target/
 runner.log
+runner_hints.json
 
 # .NET / C# build outputs
 /configurator/bin/

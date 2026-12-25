@@ -80,6 +80,68 @@ public static class ProfileStorage
         var path = GetProfilePath(baseDir, profileId);
         if (File.Exists(path))
             File.Delete(path);
+        ClearUnclosedHint(baseDir, profileId);
+    }
+
+    public static string GetHintsPath(string baseDir)
+        => Path.Combine(baseDir, "runner_hints.json");
+
+    public static Dictionary<string, List<string>> LoadUnclosedHints(string baseDir)
+    {
+        var path = GetHintsPath(baseDir);
+        if (!File.Exists(path))
+            return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            var json = File.ReadAllText(path, Encoding.UTF8);
+            var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json, JsonOptions);
+            var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            if (raw != null)
+            {
+                foreach (var kv in raw)
+                {
+                    if (kv.Value is { Count: > 0 })
+                        result[kv.Key] = kv.Value;
+                }
+            }
+            return result;
+        }
+        catch
+        {
+            return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public static void ClearUnclosedHint(string baseDir, string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+            return;
+
+        var path = GetHintsPath(baseDir);
+        if (!File.Exists(path))
+            return;
+
+        try
+        {
+            var hints = LoadUnclosedHints(baseDir);
+            if (!hints.Remove(profileId))
+                return;
+
+            if (hints.Count == 0)
+            {
+                File.Delete(path);
+            }
+            else
+            {
+                var json = JsonSerializer.Serialize(hints, JsonOptions);
+                File.WriteAllText(path, json, new UTF8Encoding(false));
+            }
+        }
+        catch
+        {
+            // Ignore non-fatal hint cleanup errors
+        }
     }
 
     public static string SanitizeProfileId(string raw)

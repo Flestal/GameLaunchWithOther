@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private bool _profileIdManuallyEdited;
     private string _currentSteamAppId = string.Empty;
     private string? _originalProfileId;
+    private List<string> _currentUnclosedNames = new();
 
     private readonly ObservableCollection<GameProfile> _profiles = new();
     private readonly ObservableCollection<CompanionApp> _companions = new();
@@ -115,6 +116,7 @@ public partial class MainWindow : Window
 
             _companions.Clear();
             OwnLauncherPanel.Visibility = Visibility.Collapsed;
+            UpdateUnclosedHintBanner(null);
             UpdateEmptyDropHint();
             UpdateLaunchOptionOutput();
         }
@@ -168,6 +170,7 @@ public partial class MainWindow : Window
             }
 
             OwnLauncherPanel.Visibility = profile.HasOwnLauncher ? Visibility.Visible : Visibility.Collapsed;
+            UpdateUnclosedHintBanner(profile.ProfileId);
             UpdateEmptyDropHint();
             UpdateLaunchOptionOutput();
         }
@@ -180,6 +183,36 @@ public partial class MainWindow : Window
     private void UpdateEmptyDropHint()
     {
         EmptyDropHint.Visibility = _companions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateUnclosedHintBanner(string? profileId)
+    {
+        _currentUnclosedNames.Clear();
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            UnclosedHintBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var hints = ProfileStorage.LoadUnclosedHints(_baseDir);
+        if (hints.TryGetValue(profileId, out var names) && names.Count > 0)
+        {
+            // Only notify about companions that still have ForceTerminate disabled
+            var stillDisabled = names.Where(n =>
+                _companions.Any(c =>
+                    c.Name.Equals(n, StringComparison.OrdinalIgnoreCase) && !c.ForceTerminate)).ToList();
+
+            if (stillDisabled.Count > 0)
+            {
+                _currentUnclosedNames = stillDisabled;
+                var joined = string.Join(", ", stillDisabled);
+                UnclosedHintTextBlock.Text = $"지난 실행에서 '{joined}'이(가) 정상 종료(WM_CLOSE)로 닫히지 않았습니다. 트레이 상주 앱이라면 '강제 종료'를 켜보세요.";
+                UnclosedHintBanner.Visibility = Visibility.Visible;
+                return;
+            }
+        }
+
+        UnclosedHintBanner.Visibility = Visibility.Collapsed;
     }
 
     private void UpdateLaunchOptionOutput()
@@ -246,6 +279,21 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(gameName))
             gameName = profileId;
 
+        if (HasOwnLauncherCheckBox.IsChecked == true && string.IsNullOrWhiteSpace(TargetProcessTextBox.Text))
+        {
+            var confirmEmptyTarget = MessageBox.Show(
+                this,
+                "자체 런처 사용에 체크했지만 '본게임 프로세스명'이 비어 있습니다.\n이 상태에서는 게임 종료 시 보조 프로그램이 자동으로 닫히지 않습니다.\n\n이대로 저장하시겠습니까?",
+                "본게임 프로세스명 미입력",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirmEmptyTarget != MessageBoxResult.Yes)
+            {
+                TargetProcessTextBox.Focus();
+                return;
+            }
+        }
+
         if (!int.TryParse(GraceSecondsTextBox.Text.Trim(), out int graceSec) || graceSec < 3)
             graceSec = 25;
 
@@ -299,6 +347,7 @@ public partial class MainWindow : Window
 
             _originalProfileId = profile.ProfileId;
             ReloadProfiles(profile.ProfileId);
+            UpdateUnclosedHintBanner(profile.ProfileId);
             UpdateLaunchOptionOutput();
 
             if (isRenaming)
@@ -521,6 +570,42 @@ public partial class MainWindow : Window
             _companions.Remove(item);
 
         SetStatus($"보조 프로그램 {selected.Count}개를 제거했습니다.");
+    }
+
+    private void EnableForceForUnclosedButton_Click(object sender, RoutedEventArgs e)
+    {
+        int updated = 0;
+        foreach (var name in _currentUnclosedNames)
+        {
+            foreach (var app in _companions.Where(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            {
+                app.ForceTerminate = true;
+                updated++;
+            }
+        }
+
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (!string.IsNullOrWhiteSpace(profileId))
+            ProfileStorage.ClearUnclosedHint(_baseDir, profileId);
+
+        UnclosedHintBanner.Visibility = Visibility.Collapsed;
+        _currentUnclosedNames.Clear();
+
+        if (updated > 0)
+        {
+            SaveCurrentProfile();
+            SetStatus($"미종료 앱 {updated}개에 '강제 종료'를 켜고 저장했습니다.");
+        }
+    }
+
+    private void DismissUnclosedHintButton_Click(object sender, RoutedEventArgs e)
+    {
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (!string.IsNullOrWhiteSpace(profileId))
+            ProfileStorage.ClearUnclosedHint(_baseDir, profileId);
+
+        UnclosedHintBanner.Visibility = Visibility.Collapsed;
+        _currentUnclosedNames.Clear();
     }
 
     private void HasOwnLauncherCheckBox_Changed(object sender, RoutedEventArgs e)

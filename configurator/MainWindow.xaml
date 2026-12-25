@@ -187,6 +187,31 @@
                                 </StackPanel>
                             </Grid>
 
+                            <!-- Banner when previous run left a companion open after WM_CLOSE -->
+                            <Border x:Name="UnclosedHintBanner"
+                                    Visibility="Collapsed"
+                                    Background="{StaticResource WarnBg}"
+                                    BorderBrush="#7A5D24"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="10,7"
+                                    Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="UnclosedHintTextBlock"
+                                               Foreground="{StaticResource WarnText}"
+                                               FontSize="12"
+                                               TextWrapping="Wrap"
+                                               VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1" Content="강제 종료 켜기" Padding="10,4" Margin="10,0,0,0" Click="EnableForceForUnclosedButton_Click"/>
+                                    <Button Grid.Column="2" Content="닫기" Padding="8,4" Margin="6,0,0,0" Click="DismissUnclosedHintButton_Click"/>
+                                </Grid>
+                            </Border>
+
                             <!-- Drop Hint Border when empty -->
                             <Border x:Name="EmptyDropHint"
                                     Background="#182230"

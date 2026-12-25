@@ -4,7 +4,7 @@ mod json;
 mod profile;
 mod win32;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -23,6 +23,13 @@ enum GameProcess {
 }
 
 impl GameProcess {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            GameProcess::Child(c) => Some(c.id()),
+            GameProcess::Shell(s) => s.pid(),
+        }
+    }
+
     fn wait(&mut self) {
         match self {
             GameProcess::Child(c) => {
@@ -38,13 +45,24 @@ impl GameProcess {
             GameProcess::Shell(s) => s.has_exited(),
         }
     }
+
+    fn terminate(&mut self) -> Result<(), u32> {
+        match self {
+            GameProcess::Child(c) => match c.kill() {
+                Ok(()) => Ok(()),
+                Err(e) => Err(e.raw_os_error().unwrap_or(5) as u32),
+            },
+            GameProcess::Shell(s) => s.terminate(),
+        }
+    }
 }
 
 struct LaunchedCompanion {
     name: String,
     track_exe_name: String,
     explicit_process_name: bool,
-    spawned_pid: Option<u32>,
+    /// Retains the OS process handle while the game runs so Windows cannot recycle this PID.
+    spawned_proc: Option<GameProcess>,
     preexisting_pids: HashSet<u32>,
     close_on_exit: bool,
     force_terminate: bool,
@@ -57,7 +75,6 @@ struct Logger {
 impl Logger {
     fn new(runner_dir: &Path) -> Self {
         let path = runner_dir.join("runner.log");
-        // Keep log small (< 256 KB)
         if let Ok(meta) = fs::metadata(&path) {
             if meta.len() > 256 * 1024 {
                 let _ = fs::remove_file(&path);
@@ -131,9 +148,9 @@ fn main() {
     };
 
     if profile.has_own_launcher {
-        run_with_own_launcher(&profile, game_exe, game_args, &logger);
+        run_with_own_launcher(&runner_dir, &profile, game_exe, game_args, &logger);
     } else {
-        run_direct_game(&profile, game_exe, game_args, &logger);
+        run_direct_game(&runner_dir, &profile, game_exe, game_args, &logger);
     }
 }
 
@@ -164,12 +181,13 @@ fn spawn_game_process(
 }
 
 fn run_direct_game(
+    runner_dir: &Path,
     profile: &GameProfile,
     game_exe: &OsString,
     game_args: &[OsString],
     logger: &Logger,
 ) {
-    let launched = launch_companions(&profile.companions, logger);
+    let mut launched = launch_companions(&profile.companions, logger);
 
     logger.log(&format!(
         "Launching direct game: {}",
@@ -177,15 +195,15 @@ fn run_direct_game(
     ));
 
     if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
-        // Kernel WaitForSingleObject -> 0.00% CPU (works for elevated games too via ShellProcess handle)
         proc.wait();
         logger.log("Direct game exited.");
     }
 
-    close_launched_companions(&launched, logger);
+    close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
 }
 
 fn run_with_own_launcher(
+    runner_dir: &Path,
     profile: &GameProfile,
     game_exe: &OsString,
     game_args: &[OsString],
@@ -224,20 +242,16 @@ fn run_with_own_launcher(
 
     let spawn_time = Instant::now();
     let Some(mut launcher_proc) = spawn_game_process(game_exe, game_args, logger) else {
-        close_launched_companions(&launched, logger);
+        close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
         return;
     };
 
     if !has_target {
-        // No target game process specified -> wait for launcher to exit, do NOT auto-close companions.
         logger.log("No targetProcessName configured for own-launcher game; skipping auto-close.");
         launcher_proc.wait();
         return;
     }
 
-    // Phase 1: Wait for the actual game process to appear.
-    // Track BOTH the spawned launcher handle and any newly-started process matching `launcher_exe_name`
-    // so companions stay alive across launcher self-updates / handoffs.
     let configured_grace = Duration::from_secs(profile.launcher_grace_seconds);
     let mut child_exited = false;
     let mut launcher_exited_at: Option<(Instant, Duration)> = None;
@@ -300,21 +314,18 @@ fn run_with_own_launcher(
     }
 
     if !target_detected {
-        close_launched_companions(&launched, logger);
+        close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
         return;
     }
 
-    // Phase 2: If configured to delay companions until target starts, launch them now.
     if profile.launch_companions_when_target_starts {
         launched = launch_companions(&profile.companions, logger);
     }
 
-    // Phase 3: Wait for target game process to exit (0% CPU via WaitForSingleObject, fallback polling on anti-cheat).
     win32::wait_for_process_name_exit(target_exe);
     logger.log(&format!("Target game '{target_exe}' exited."));
 
-    // Phase 4: Close only the companion apps that we started.
-    close_launched_companions(&launched, logger);
+    close_launched_companions(runner_dir, &profile.profile_id, &mut launched, logger);
 }
 
 fn join_windows_args(args: &[OsString]) -> String {
@@ -379,7 +390,7 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
         };
 
         let is_direct_exe = file_exe_name.to_ascii_lowercase().ends_with(".exe");
-        let spawn_result: Result<Option<u32>, String> = if is_direct_exe {
+        let spawn_result: Result<GameProcess, String> = if is_direct_exe {
             let mut cmd = Command::new(&app.path);
             if !working_dir.is_empty() {
                 cmd.current_dir(&working_dir);
@@ -388,22 +399,24 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
                 cmd.raw_arg(&app.arguments);
             }
             match cmd.spawn() {
-                Ok(child) => Ok(Some(child.id())),
+                Ok(child) => Ok(GameProcess::Child(child)),
                 Err(e) => {
                     logger.log(&format!(
                         "Direct spawn failed for '{}' ({e}); retrying via ShellExecuteExW.",
                         app.name
                     ));
                     win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
-                        .map(|sp| sp.pid())
+                        .map(GameProcess::Shell)
                 }
             }
         } else {
-            win32::shell_execute_process(&app.path, &app.arguments, &working_dir).map(|sp| sp.pid())
+            win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
+                .map(GameProcess::Shell)
         };
 
         match spawn_result {
-            Ok(pid) => {
+            Ok(proc) => {
+                let pid = proc.pid();
                 logger.log(&format!(
                     "Launched companion '{}' (pid={pid:?}, track='{}', close_on_exit={}, force_terminate={}).",
                     app.name, track_exe_name, app.close_on_exit, app.force_terminate
@@ -412,7 +425,7 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
                     name: app.name.clone(),
                     track_exe_name,
                     explicit_process_name,
-                    spawned_pid: pid,
+                    spawned_proc: Some(proc),
                     preexisting_pids: preexisting,
                     close_on_exit: app.close_on_exit,
                     force_terminate: app.force_terminate,
@@ -427,91 +440,276 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
     launched
 }
 
-fn close_launched_companions(launched: &[LaunchedCompanion], logger: &Logger) {
-    let mut graceful_only_pids = HashSet::new();
-    let mut force_allowed_pids = HashSet::new();
+enum CloseTarget {
+    /// Exact process handle owned by `LaunchedCompanion` (prevents PID reuse & avoids killing unrelated instances).
+    DirectHandle {
+        companion_idx: usize,
+        pid: u32,
+        force_terminate: bool,
+    },
+    /// Newly-spawned PIDs for wrapper/stub/multi-process companions (e.g. Discord Update.exe -> Discord.exe).
+    TrackedPids {
+        companion_idx: usize,
+        pids: Vec<u32>,
+        force_terminate: bool,
+    },
+}
 
-    for item in launched {
+fn close_launched_companions(
+    runner_dir: &Path,
+    profile_id: &str,
+    launched: &mut [LaunchedCompanion],
+    logger: &Logger,
+) {
+    let mut targets: Vec<CloseTarget> = Vec::new();
+    let mut all_wm_close_pids: HashSet<u32> = HashSet::new();
+
+    for (idx, item) in launched.iter_mut().enumerate() {
         if !item.close_on_exit {
             continue;
         }
 
-        let target_set = if item.force_terminate {
-            &mut force_allowed_pids
-        } else {
-            &mut graceful_only_pids
-        };
+        // Check actual OS handle first (eliminates PID reuse race).
+        let handle_alive = item
+            .spawned_proc
+            .as_mut()
+            .is_some_and(|p| !p.has_exited());
 
-        // If the companion is a normal single-process app (no explicit wrapper processName)
-        // and the exact PID we spawned is still alive, close ONLY that PID so we never kill
-        // another instance of the same .exe that the user manually opened during the game.
-        let direct_pid_alive = item.spawned_pid.filter(|&pid| win32::is_pid_alive(pid));
-        if !item.explicit_process_name {
-            if let Some(pid) = direct_pid_alive {
-                target_set.insert(pid);
+        if !item.explicit_process_name && handle_alive {
+            if let Some(pid) = item.spawned_proc.as_ref().and_then(|p| p.pid()) {
+                all_wm_close_pids.insert(pid);
                 logger.log(&format!(
-                    "Queued companion '{}' PID {pid} for exit (force={}).",
+                    "Queued companion '{}' handle PID {pid} for exit (force={}).",
                     item.name, item.force_terminate
                 ));
+                targets.push(CloseTarget::DirectHandle {
+                    companion_idx: idx,
+                    pid,
+                    force_terminate: item.force_terminate,
+                });
                 continue;
             }
         }
 
-        // Fallback for wrapper/stub/multi-process companions (e.g., Discord Update.exe -> Discord.exe)
-        // or when spawned_pid already exited: close newly-started PIDs matching `track_exe_name`.
-        let mut matched = Vec::new();
-        if let Some(pid) = direct_pid_alive {
-            target_set.insert(pid);
-            matched.push(pid);
+        // Fallback for wrapper/stub/multi-process apps (or when initial launcher stub already exited):
+        // find newly-spawned PIDs matching `track_exe_name` excluding preexisting PIDs.
+        let mut matched_pids = Vec::new();
+        if handle_alive {
+            if let Some(pid) = item.spawned_proc.as_ref().and_then(|p| p.pid()) {
+                matched_pids.push(pid);
+                all_wm_close_pids.insert(pid);
+            }
         }
         if item.track_exe_name.to_ascii_lowercase().ends_with(".exe") {
             for pid in win32::find_processes_by_name(&item.track_exe_name) {
-                if !item.preexisting_pids.contains(&pid) && target_set.insert(pid) {
-                    matched.push(pid);
+                if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
+                    matched_pids.push(pid);
+                    all_wm_close_pids.insert(pid);
                 }
             }
         }
 
-        logger.log(&format!(
-            "Queued companion '{}' (track='{}', pids={matched:?}, force={}).",
-            item.name, item.track_exe_name, item.force_terminate
-        ));
+        if !matched_pids.is_empty() {
+            logger.log(&format!(
+                "Queued companion '{}' (track='{}', pids={matched_pids:?}, force={}).",
+                item.name, item.track_exe_name, item.force_terminate
+            ));
+            targets.push(CloseTarget::TrackedPids {
+                companion_idx: idx,
+                pids: matched_pids,
+                force_terminate: item.force_terminate,
+            });
+        }
     }
 
-    if !graceful_only_pids.is_empty() {
-        let report = win32::close_pids(&graceful_only_pids, Duration::from_secs(3), false);
-        log_close_report("WM_CLOSE only", &report, logger);
+    if targets.is_empty() {
+        update_unclosed_hints(runner_dir, profile_id, &[], logger);
+        return;
     }
 
-    if !force_allowed_pids.is_empty() {
-        let report = win32::close_pids(&force_allowed_pids, Duration::from_secs(3), true);
-        log_close_report("WM_CLOSE + force", &report, logger);
+    // Step 1: Send WM_CLOSE to visible windows first (falling back to hidden windows only if none are visible).
+    win32::post_wm_close_visible_first(&all_wm_close_pids);
+
+    // Step 2: Wait up to 3 seconds across all targets in parallel for graceful exit.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let any_alive = targets.iter().any(|t| match t {
+            CloseTarget::DirectHandle { companion_idx, .. } => launched[*companion_idx]
+                .spawned_proc
+                .as_mut()
+                .is_some_and(|p| !p.has_exited()),
+            CloseTarget::TrackedPids { pids, .. } => pids.iter().any(|&p| win32::is_pid_alive(p)),
+        });
+
+        if !any_alive || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    // Step 3: Check final status per target, force-terminate only if enabled, and collect unclosed hints.
+    let mut unclosed_no_force_names: Vec<String> = Vec::new();
+
+    for target in targets {
+        match target {
+            CloseTarget::DirectHandle {
+                companion_idx,
+                pid,
+                force_terminate,
+            } => {
+                let item = &mut launched[companion_idx];
+                let still_alive = item
+                    .spawned_proc
+                    .as_mut()
+                    .is_some_and(|p| !p.has_exited());
+                if !still_alive {
+                    logger.log(&format!("Closed '{}' (PID {pid}) gracefully via WM_CLOSE.", item.name));
+                } else if !force_terminate {
+                    logger.log(&format!(
+                        "'{}' (PID {pid}) stayed running after WM_CLOSE (forceTerminate=false; likely tray app).",
+                        item.name
+                    ));
+                    unclosed_no_force_names.push(item.name.clone());
+                } else if let Some(proc) = item.spawned_proc.as_mut() {
+                    match proc.terminate() {
+                        Ok(()) => logger.log(&format!(
+                            "Force-terminated '{}' (PID {pid}).",
+                            item.name
+                        )),
+                        Err(err) => logger.log(&format!(
+                            "Failed to terminate '{}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied).",
+                            item.name
+                        )),
+                    }
+                }
+            }
+            CloseTarget::TrackedPids {
+                companion_idx,
+                pids,
+                force_terminate,
+            } => {
+                let name = launched[companion_idx].name.clone();
+                let remaining: Vec<u32> = pids
+                    .into_iter()
+                    .filter(|&p| win32::is_pid_alive(p))
+                    .collect();
+
+                if remaining.is_empty() {
+                    logger.log(&format!("Closed '{name}' gracefully via WM_CLOSE."));
+                } else if !force_terminate {
+                    logger.log(&format!(
+                        "'{name}' (PIDs {remaining:?}) stayed running after WM_CLOSE (forceTerminate=false; likely tray app)."
+                    ));
+                    unclosed_no_force_names.push(name);
+                } else {
+                    for pid in remaining {
+                        match win32::terminate_pid(pid) {
+                            Ok(()) => logger.log(&format!("Force-terminated '{name}' (PID {pid}).")),
+                            Err(err) => logger.log(&format!(
+                                "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    update_unclosed_hints(runner_dir, profile_id, &unclosed_no_force_names, logger);
+}
+
+/// Persists (or clears) names of companion apps that remained alive after `WM_CLOSE` with `forceTerminate=false`
+/// into `runner_hints.json` so the configurator UI can notify the user next time they open the profile.
+fn update_unclosed_hints(
+    runner_dir: &Path,
+    profile_id: &str,
+    unclosed_names: &[String],
+    logger: &Logger,
+) {
+    if profile_id.trim().is_empty() {
+        return;
+    }
+
+    let hints_path = runner_dir.join("runner_hints.json");
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Ok(raw) = fs::read_to_string(&hints_path) {
+        if let Ok(root) = json::parse(&raw) {
+            if let Some(obj) = root.as_object() {
+                for (k, v) in obj {
+                    if let Some(arr) = v.as_array() {
+                        let names: Vec<String> = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect();
+                        if !names.is_empty() {
+                            map.insert(k.clone(), names);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if unclosed_names.is_empty() {
+        map.remove(profile_id);
+    } else {
+        let mut dedup = Vec::new();
+        for n in unclosed_names {
+            if !dedup.contains(n) {
+                dedup.push(n.clone());
+            }
+        }
+        map.insert(profile_id.to_string(), dedup);
+    }
+
+    if map.is_empty() {
+        let _ = fs::remove_file(&hints_path);
+        return;
+    }
+
+    let serialized = serialize_hints_json(&map);
+    if let Err(e) = fs::write(&hints_path, serialized) {
+        logger.log(&format!("Failed to write runner_hints.json: {e}"));
     }
 }
 
-fn log_close_report(mode: &str, report: &win32::CloseReport, logger: &Logger) {
-    if !report.closed_gracefully.is_empty() {
-        logger.log(&format!(
-            "[{mode}] Closed gracefully: {:?}",
-            report.closed_gracefully
-        ));
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
     }
-    if !report.force_terminated.is_empty() {
-        logger.log(&format!(
-            "[{mode}] Force-terminated: {:?}",
-            report.force_terminated
-        ));
+    out.push('"');
+    out
+}
+
+fn serialize_hints_json(map: &BTreeMap<String, Vec<String>>) -> String {
+    let mut out = String::from("{\n");
+    for (i, (k, vals)) in map.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&escape_json_str(k));
+        out.push_str(": [");
+        for (j, v) in vals.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&escape_json_str(v));
+        }
+        out.push(']');
+        if i + 1 < map.len() {
+            out.push(',');
+        }
+        out.push('\n');
     }
-    if !report.skipped_force.is_empty() {
-        logger.log(&format!(
-            "[{mode}] Still running after WM_CLOSE (forceTerminate=false): {:?}",
-            report.skipped_force
-        ));
-    }
-    if !report.failed.is_empty() {
-        logger.log(&format!(
-            "[{mode}] Failed to terminate (pid, win32_err): {:?} (err=5 means access denied / elevated app)",
-            report.failed
-        ));
-    }
+    out.push_str("}\n");
+    out
 }

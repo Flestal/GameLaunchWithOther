@@ -1,12 +1,12 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type HANDLE = *mut core::ffi::c_void;
 type HWND = *mut core::ffi::c_void;
@@ -83,6 +83,7 @@ extern "system" {
 extern "system" {
     fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
+    fn IsWindowVisible(hWnd: HWND) -> BOOL;
     fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: UINT) -> i32;
 }
@@ -113,6 +114,7 @@ pub fn show_info_message(title: &str, text: &str) {
 }
 
 /// Owned handle to a process spawned via `ShellExecuteExW` (supports UAC elevation).
+/// Keeping `handle` open prevents Windows from recycling this PID while we hold it.
 pub struct ShellProcess {
     handle: HANDLE,
     pid: Option<u32>,
@@ -139,6 +141,22 @@ impl ShellProcess {
         }
         unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
     }
+
+    /// Attempts to force-terminate the held process handle (or by PID if handle lacks terminate rights).
+    pub fn terminate(&self) -> Result<(), u32> {
+        if !self.handle.is_null() {
+            unsafe {
+                if TerminateProcess(self.handle, 0) != 0 {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(pid) = self.pid {
+            terminate_pid(pid)
+        } else {
+            Err(5)
+        }
+    }
 }
 
 impl Drop for ShellProcess {
@@ -153,7 +171,7 @@ impl Drop for ShellProcess {
 }
 
 /// Launches a program via `ShellExecuteExW` (supports UAC elevation, .lnk, .bat, etc.)
-/// and retains `hProcess` so the caller can wait on elevated processes with 0% CPU.
+/// and retains `hProcess` so the caller can wait on or track elevated processes cleanly.
 pub fn shell_execute_process(
     file: &str,
     args: &str,
@@ -267,6 +285,25 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Force-terminates `pid` via `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`.
+/// Returns `Ok(())` on success or `Err(win32_error_code)` on failure (e.g., 5 = access denied).
+pub fn terminate_pid(pid: u32) -> Result<(), u32> {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return Err(GetLastError());
+        }
+        let ok = TerminateProcess(h, 0);
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        CloseHandle(h);
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
 /// Waits for `pid` to exit using kernel `WaitForSingleObject` (0% CPU).
 /// Returns `true` if successfully waited via handle, `false` if `OpenProcess(SYNCHRONIZE)` was denied.
 pub fn wait_for_pid_kernel(pid: u32) -> bool {
@@ -310,82 +347,59 @@ pub fn wait_for_process_name_exit(exe_name: &str) {
     }
 }
 
-struct EnumCloseCtx {
+struct EnumWindowsCollectCtx {
     target_pids: HashSet<u32>,
+    visible: HashMap<u32, Vec<HWND>>,
+    hidden: HashMap<u32, Vec<HWND>>,
 }
 
-unsafe extern "system" fn enum_windows_close_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &*(lparam as *const EnumCloseCtx);
+unsafe extern "system" fn enum_windows_collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut EnumWindowsCollectCtx);
     let mut pid: DWORD = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if ctx.target_pids.contains(&pid) {
-        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if IsWindowVisible(hwnd) != 0 {
+            ctx.visible.entry(pid).or_default().push(hwnd);
+        } else {
+            ctx.hidden.entry(pid).or_default().push(hwnd);
+        }
     }
     1
 }
 
-#[derive(Debug, Default)]
-pub struct CloseReport {
-    pub closed_gracefully: Vec<u32>,
-    pub force_terminated: Vec<u32>,
-    pub skipped_force: Vec<u32>,
-    pub failed: Vec<(u32, u32)>,
-}
-
-/// Gracefully closes target PIDs via WM_CLOSE first and waits up to `grace`.
-/// Only force-terminates remaining PIDs if `force_terminate` is true; reports detailed outcome.
-pub fn close_pids(pids: &HashSet<u32>, grace: Duration, force_terminate: bool) -> CloseReport {
-    let mut report = CloseReport::default();
+/// Sends `WM_CLOSE` to visible top-level windows of each PID first.
+/// Only falls back to hidden top-level windows if a PID has NO visible windows at all.
+pub fn post_wm_close_visible_first(pids: &HashSet<u32>) {
     if pids.is_empty() {
-        return report;
+        return;
     }
 
-    let ctx = EnumCloseCtx {
+    let mut ctx = EnumWindowsCollectCtx {
         target_pids: pids.clone(),
+        visible: HashMap::new(),
+        hidden: HashMap::new(),
     };
+
     unsafe {
-        EnumWindows(enum_windows_close_cb, &ctx as *const EnumCloseCtx as LPARAM);
-    }
+        EnumWindows(
+            enum_windows_collect_cb,
+            &mut ctx as *mut EnumWindowsCollectCtx as LPARAM,
+        );
 
-    let deadline = Instant::now() + grace;
-    let remaining: Vec<u32> = loop {
-        let alive: Vec<u32> = pids.iter().copied().filter(|&p| is_pid_alive(p)).collect();
-        if alive.is_empty() || Instant::now() >= deadline {
-            break alive;
-        }
-        thread::sleep(Duration::from_millis(120));
-    };
-
-    let remaining_set: HashSet<u32> = remaining.iter().copied().collect();
-    for &pid in pids {
-        if !remaining_set.contains(&pid) {
-            report.closed_gracefully.push(pid);
-        }
-    }
-
-    for pid in remaining {
-        if !force_terminate {
-            report.skipped_force.push(pid);
-            continue;
-        }
-
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if h.is_null() {
-                let err = GetLastError();
-                report.failed.push((pid, err));
-                continue;
+        for &pid in pids {
+            if let Some(vis_hwnds) = ctx.visible.get(&pid) {
+                if !vis_hwnds.is_empty() {
+                    for &hwnd in vis_hwnds {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    continue;
+                }
             }
-            let ok = TerminateProcess(h, 0);
-            let err = if ok == 0 { GetLastError() } else { 0 };
-            CloseHandle(h);
-            if ok != 0 {
-                report.force_terminated.push(pid);
-            } else {
-                report.failed.push((pid, err));
+            if let Some(hid_hwnds) = ctx.hidden.get(&pid) {
+                for &hwnd in hid_hwnds {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
             }
         }
     }
-
-    report
 }
