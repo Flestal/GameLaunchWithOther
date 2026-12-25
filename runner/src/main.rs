@@ -1167,6 +1167,11 @@ fn close_launched_companions(
                 pids: tracked_pairs,
                 force_terminate: item.force_terminate,
             });
+        } else {
+            logger.log(&format!(
+                "No live PIDs found for companion '{}' (track='{}') during cleanup.",
+                item.name, item.track_exe_name
+            ));
         }
     }
 
@@ -1237,8 +1242,40 @@ fn close_launched_companions(
         return;
     }
 
-    // Step 1: Send WM_CLOSE to visible windows first (falling back to hidden windows only if none are visible).
-    win32::post_wm_close_visible_first(&all_wm_close_pids);
+    // Step 1: Send WM_CLOSE to visible windows; only fall back to hidden windows for apps with forceTerminate=true
+    // so tray/hotkey internal windows are never left half-broken on apps with forceTerminate=false.
+    let mut allow_hidden_fallback_pids: HashSet<u32> = HashSet::new();
+    for t in &targets {
+        match t {
+            CloseTarget::DirectHandle {
+                pid,
+                force_terminate: true,
+                ..
+            } => {
+                allow_hidden_fallback_pids.insert(*pid);
+            }
+            CloseTarget::ReclaimedPids {
+                pids,
+                force_terminate: true,
+                ..
+            } => {
+                for &(p, _) in pids {
+                    allow_hidden_fallback_pids.insert(p);
+                }
+            }
+            CloseTarget::TrackedPids {
+                pids,
+                force_terminate: true,
+                ..
+            } => {
+                for &(p, _) in pids {
+                    allow_hidden_fallback_pids.insert(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    win32::post_wm_close(&all_wm_close_pids, &allow_hidden_fallback_pids);
 
     // Step 2: Wait up to `close_grace_seconds` (default 5s, configurable per profile) across all targets.
     let deadline = Instant::now() + Duration::from_secs(close_grace_seconds.clamp(1, 60));
@@ -1670,13 +1707,25 @@ fn load_and_prune_state(runner_dir: &Path) -> Vec<StateEntry> {
         .collect()
 }
 
+fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    fs::write(&tmp_path, content)?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn save_state(runner_dir: &Path, entries: &[StateEntry], logger: &Logger) {
     let path = state_file_path(runner_dir);
     if entries.is_empty() {
         let _ = fs::remove_file(&path);
         return;
     }
-    if let Err(e) = fs::write(&path, serialize_state_json(entries)) {
+    if let Err(e) = write_file_atomic(&path, &serialize_state_json(entries)) {
         logger.log(&format!("Failed to write runner_state.json: {e}"));
     }
 }
@@ -1806,7 +1855,7 @@ fn update_unclosed_hints(
     }
 
     let serialized = serialize_hints_json(&map);
-    if let Err(e) = fs::write(&hints_path, serialized) {
+    if let Err(e) = write_file_atomic(&hints_path, &serialized) {
         logger.log(&format!("Failed to write runner_hints.json: {e}"));
     }
 }

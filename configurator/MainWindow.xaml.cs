@@ -977,6 +977,36 @@ public partial class MainWindow : Window
 
     private void CopyLaunchOptionButton_Click(object sender, RoutedEventArgs e)
     {
+        var profileId = ProfileStorage.SanitizeProfileId(ProfileIdTextBox.Text);
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            MessageBox.Show(
+                this,
+                "먼저 연결할 게임 이름 또는 프로필 ID를 입력하고 저장해 주세요.",
+                "복사할 수 없음",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            GameNameTextBox.Focus();
+            return;
+        }
+
+        var profilePath = ProfileStorage.GetProfilePath(_baseDir, profileId);
+        if (_isDirty || !File.Exists(profilePath))
+        {
+            var res = MessageBox.Show(
+                this,
+                "현재 프로필이 아직 저장되지 않았습니다.\n저장하지 않고 복사하면 스팀에서 실행할 때 보조 프로그램이 동작하지 않거나 이전 설정으로 실행됩니다.\n\n저장 후 복사하시겠습니까?",
+                "저장 확인",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Question);
+
+            if (res == MessageBoxResult.Cancel)
+                return;
+
+            if (res == MessageBoxResult.Yes && !SaveCurrentProfile())
+                return;
+        }
+
         var text = LaunchOptionOutputTextBox.Text;
         if (string.IsNullOrWhiteSpace(text))
             return;

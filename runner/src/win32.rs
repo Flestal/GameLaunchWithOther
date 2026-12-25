@@ -876,15 +876,17 @@ unsafe extern "system" fn enum_windows_collect_cb(hwnd: HWND, lparam: LPARAM) ->
     1
 }
 
-/// Sends `WM_CLOSE` to visible top-level windows of each PID first.
-/// Only falls back to hidden top-level windows if a PID has NO visible windows at all.
-pub fn post_wm_close_visible_first(pids: &HashSet<u32>) {
-    if pids.is_empty() {
+/// Sends `WM_CLOSE` to visible top-level windows of each PID in `all_pids`.
+/// Only falls back to hidden top-level windows when a PID has NO visible windows AND is in
+/// `allow_hidden_fallback_pids` (`forceTerminate=true`), preventing tray/hotkey internal windows
+/// from being broken on apps that have `forceTerminate=false`.
+pub fn post_wm_close(all_pids: &HashSet<u32>, allow_hidden_fallback_pids: &HashSet<u32>) {
+    if all_pids.is_empty() {
         return;
     }
 
     let mut ctx = EnumWindowsCollectCtx {
-        target_pids: pids.clone(),
+        target_pids: all_pids.clone(),
         visible: HashMap::new(),
         hidden: HashMap::new(),
     };
@@ -895,7 +897,7 @@ pub fn post_wm_close_visible_first(pids: &HashSet<u32>) {
             &mut ctx as *mut EnumWindowsCollectCtx as LPARAM,
         );
 
-        for &pid in pids {
+        for &pid in all_pids {
             if let Some(vis_hwnds) = ctx.visible.get(&pid) {
                 if !vis_hwnds.is_empty() {
                     for &hwnd in vis_hwnds {
@@ -904,9 +906,11 @@ pub fn post_wm_close_visible_first(pids: &HashSet<u32>) {
                     continue;
                 }
             }
-            if let Some(hid_hwnds) = ctx.hidden.get(&pid) {
-                for &hwnd in hid_hwnds {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            if allow_hidden_fallback_pids.contains(&pid) {
+                if let Some(hid_hwnds) = ctx.hidden.get(&pid) {
+                    for &hwnd in hid_hwnds {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
                 }
             }
         }
