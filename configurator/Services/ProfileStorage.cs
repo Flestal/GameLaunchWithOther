@@ -23,11 +23,15 @@ public static class ProfileStorage
         => Path.Combine(GetProfilesDir(baseDir), $"{SanitizeProfileId(profileId)}.json");
 
     public static List<GameProfile> LoadAll(string baseDir)
+        => LoadAllWithErrors(baseDir).Profiles;
+
+    public static (List<GameProfile> Profiles, int FailedCount) LoadAllWithErrors(string baseDir)
     {
         var dir = GetProfilesDir(baseDir);
         var result = new List<GameProfile>();
+        int failedCount = 0;
         if (!Directory.Exists(dir))
-            return result;
+            return (result, 0);
 
         foreach (var file in Directory.GetFiles(dir, "*.json").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
         {
@@ -44,14 +48,18 @@ public static class ProfileStorage
                     profile.Companions ??= new List<CompanionApp>();
                     result.Add(profile);
                 }
+                else
+                {
+                    failedCount++;
+                }
             }
             catch
             {
-                // Ignore unreadable or malformed JSON files
+                failedCount++;
             }
         }
 
-        return result;
+        return (result, failedCount);
     }
 
     public static string Save(string baseDir, GameProfile profile)
@@ -70,8 +78,10 @@ public static class ProfileStorage
             profile.LauncherGraceSeconds = 600;
 
         var path = GetProfilePath(baseDir, profile.ProfileId);
+        var tmpPath = path + ".tmp";
         var json = JsonSerializer.Serialize(profile, JsonOptions);
-        File.WriteAllText(path, json, new UTF8Encoding(false));
+        File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
+        File.Move(tmpPath, path, overwrite: true);
         return path;
     }
 

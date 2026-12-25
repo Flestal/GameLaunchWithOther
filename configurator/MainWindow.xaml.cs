@@ -77,10 +77,13 @@ public partial class MainWindow : Window
     private void ReloadProfiles(string? selectProfileId = null)
     {
         _isLoadingUi = true;
+        int failedCount = 0;
         try
         {
             _profiles.Clear();
-            foreach (var profile in ProfileStorage.LoadAll(_baseDir))
+            var (loaded, failed) = ProfileStorage.LoadAllWithErrors(_baseDir);
+            failedCount = failed;
+            foreach (var profile in loaded)
             {
                 _profiles.Add(profile);
             }
@@ -99,6 +102,11 @@ public partial class MainWindow : Window
         finally
         {
             _isLoadingUi = false;
+        }
+
+        if (failedCount > 0)
+        {
+            SetStatus($"주의: 읽지 못한 프로필 파일이 {failedCount}개 있습니다. profiles 폴더의 JSON 형식을 확인하세요.");
         }
     }
 
@@ -933,7 +941,9 @@ public partial class MainWindow : Window
             CopyLaunchOptionButton.Content = "복사됨!";
             _copyResetTimer.Stop();
             _copyResetTimer.Start();
-            SetStatus("스팀 실행 옵션을 클립보드에 복사했습니다.");
+            SetStatus(string.IsNullOrWhiteSpace(ExistingOptionsTextBox.Text)
+                ? "스팀 실행 옵션을 복사했습니다. (기존에 쓰던 실행 옵션이 있다면 위 칸에 입력해 함께 복사하세요.)"
+                : "스팀 실행 옵션을 클립보드에 복사했습니다.");
         }
         catch (Exception ex)
         {
