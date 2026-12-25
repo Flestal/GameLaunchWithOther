@@ -606,6 +606,15 @@ public partial class MainWindow : Window
             return;
         }
 
+        // ConfirmUnsavedChanges() may have called SaveCurrentProfile() -> ReloadProfiles(),
+        // which rebuilds `_profiles` and re-selects the saved item. Re-resolve `profile`
+        // from the refreshed collection and sync ListBox selection to match the editor.
+        profile = _profiles.FirstOrDefault(p =>
+            p.ProfileId.Equals(profile.ProfileId, StringComparison.OrdinalIgnoreCase)) ?? profile;
+        _isLoadingUi = true;
+        ProfileListBox.SelectedItem = profile;
+        _isLoadingUi = false;
+
         LoadProfileToEditor(profile);
         SetStatus($"프로필 불러옴: {profile.GameName}");
     }

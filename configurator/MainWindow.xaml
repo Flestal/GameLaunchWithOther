@@ -365,8 +365,10 @@
                                                   VerticalAlignment="Center"
                                                   Checked="EditorField_Changed"
                                                   Unchecked="EditorField_Changed"/>
-                                        <TextBlock Grid.Column="1" Text="런처 종료 후 대기(초):" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" Margin="16,0,8,0"/>
-                                        <TextBox x:Name="GraceSecondsTextBox" Grid.Column="2" Text="25" HorizontalContentAlignment="Center" TextChanged="EditorField_Changed"/>
+                                        <TextBlock Grid.Column="1" Text="런처 종료 후 대기(초):" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" Margin="16,0,8,0"
+                                                   ToolTip="런처가 켜진 뒤 5초 이내에 바로 종료되는 경우(스텁·재실행 대응)에는 설정값과 무관하게 최소 180초 대기합니다."/>
+                                        <TextBox x:Name="GraceSecondsTextBox" Grid.Column="2" Text="25" HorizontalContentAlignment="Center" TextChanged="EditorField_Changed"
+                                                 ToolTip="런처가 켜진 뒤 5초 이내에 바로 종료되는 경우(스텁·재실행 대응)에는 설정값과 무관하게 최소 180초 대기합니다."/>
                                     </Grid>
 
                                     <CheckBox x:Name="WaitWhileLauncherAliveCheckBox"
