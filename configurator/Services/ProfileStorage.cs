@@ -83,34 +83,75 @@ public static class ProfileStorage
         ClearUnclosedHint(baseDir, profileId);
     }
 
+    public class ProfileHintInfo
+    {
+        public List<string> UnclosedNoForce { get; set; } = new();
+        public List<string> TerminateFailed { get; set; } = new();
+        public bool IsEmpty => UnclosedNoForce.Count == 0 && TerminateFailed.Count == 0;
+    }
+
     public static string GetHintsPath(string baseDir)
         => Path.Combine(baseDir, "runner_hints.json");
 
-    public static Dictionary<string, List<string>> LoadUnclosedHints(string baseDir)
+    public static Dictionary<string, ProfileHintInfo> LoadProfileHints(string baseDir)
     {
         var path = GetHintsPath(baseDir);
+        var result = new Dictionary<string, ProfileHintInfo>(StringComparer.OrdinalIgnoreCase);
         if (!File.Exists(path))
-            return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            return result;
 
         try
         {
             var json = File.ReadAllText(path, Encoding.UTF8);
-            var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json, JsonOptions);
-            var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            if (raw != null)
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return result;
+
+            foreach (var prop in doc.RootElement.EnumerateObject())
             {
-                foreach (var kv in raw)
+                var info = new ProfileHintInfo();
+                if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
-                    if (kv.Value is { Count: > 0 })
-                        result[kv.Key] = kv.Value;
+                    // Legacy array format compatibility
+                    foreach (var el in prop.Value.EnumerateArray())
+                    {
+                        var s = el.GetString();
+                        if (!string.IsNullOrWhiteSpace(s))
+                            info.UnclosedNoForce.Add(s);
+                    }
                 }
+                else if (prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    if (prop.Value.TryGetProperty("unclosedNoForce", out var uArr) && uArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in uArr.EnumerateArray())
+                        {
+                            var s = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(s))
+                                info.UnclosedNoForce.Add(s);
+                        }
+                    }
+                    if (prop.Value.TryGetProperty("terminateFailed", out var fArr) && fArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in fArr.EnumerateArray())
+                        {
+                            var s = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(s))
+                                info.TerminateFailed.Add(s);
+                        }
+                    }
+                }
+
+                if (!info.IsEmpty)
+                    result[prop.Name] = info;
             }
-            return result;
         }
         catch
         {
-            return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            // Ignore malformed hint files
         }
+
+        return result;
     }
 
     public static void ClearUnclosedHint(string baseDir, string profileId)
@@ -124,7 +165,7 @@ public static class ProfileStorage
 
         try
         {
-            var hints = LoadUnclosedHints(baseDir);
+            var hints = LoadProfileHints(baseDir);
             if (!hints.Remove(profileId))
                 return;
 

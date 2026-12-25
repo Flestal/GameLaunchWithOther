@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private bool _profileIdManuallyEdited;
     private string _currentSteamAppId = string.Empty;
     private string? _originalProfileId;
+    private SteamGameInfo? _selectedSteamGame;
     private List<string> _currentUnclosedNames = new();
 
     private readonly ObservableCollection<GameProfile> _profiles = new();
@@ -105,6 +106,7 @@ public partial class MainWindow : Window
 
             _originalProfileId = null;
             _currentSteamAppId = string.Empty;
+            _selectedSteamGame = null;
             _profileIdManuallyEdited = false;
 
             GameNameTextBox.Text = string.Empty;
@@ -152,6 +154,7 @@ public partial class MainWindow : Window
                 (!string.IsNullOrWhiteSpace(profile.SteamAppId) && g.AppId == profile.SteamAppId) ||
                 g.Name.Equals(profile.GameName, StringComparison.OrdinalIgnoreCase));
             SteamGamesComboBox.SelectedItem = matchedGame;
+            _selectedSteamGame = matchedGame;
             if (matchedGame == null)
                 SteamGamesComboBox.Text = string.Empty;
 
@@ -197,22 +200,39 @@ public partial class MainWindow : Window
             return;
         }
 
-        var hints = ProfileStorage.LoadUnclosedHints(_baseDir);
-        if (hints.TryGetValue(profileId, out var names) && names.Count > 0)
+        var hints = ProfileStorage.LoadProfileHints(_baseDir);
+        if (!hints.TryGetValue(profileId, out var info) || info.IsEmpty)
         {
-            // Only notify about companions that still have ForceTerminate disabled
-            var stillDisabled = names.Where(n =>
-                _companions.Any(c =>
-                    c.Name.Equals(n, StringComparison.OrdinalIgnoreCase) && !c.ForceTerminate)).ToList();
+            UnclosedHintBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
 
-            if (stillDisabled.Count > 0)
-            {
-                _currentUnclosedNames = stillDisabled;
-                var joined = string.Join(", ", stillDisabled);
-                UnclosedHintTextBlock.Text = $"지난 실행에서 '{joined}'이(가) 정상 종료(WM_CLOSE)로 닫히지 않았습니다. 트레이 상주 앱이라면 '강제 종료'를 켜보세요.";
-                UnclosedHintBanner.Visibility = Visibility.Visible;
-                return;
-            }
+        var stillDisabled = info.UnclosedNoForce.Where(n =>
+            _companions.Any(c =>
+                c.Name.Equals(n, StringComparison.OrdinalIgnoreCase) && !c.ForceTerminate)).ToList();
+
+        var lines = new List<string>();
+        if (info.TerminateFailed.Count > 0)
+        {
+            var failedNames = string.Join(", ", info.TerminateFailed);
+            lines.Add($"지난 실행에서 '{failedNames}'을(를) 종료하지 못했습니다(권한 부족). 관리자 권한 앱은 일반 권한 러너로 닫을 수 없습니다.");
+        }
+
+        if (stillDisabled.Count > 0)
+        {
+            _currentUnclosedNames = stillDisabled;
+            var unclosedNames = string.Join(", ", stillDisabled);
+            lines.Add($"지난 실행에서 '{unclosedNames}'이(가) 정상 종료(WM_CLOSE)로 닫히지 않았습니다. 트레이 상주 앱이라면 '강제 종료'를 켜보세요.");
+        }
+
+        if (lines.Count > 0)
+        {
+            UnclosedHintTextBlock.Text = string.Join("\n", lines);
+            EnableForceForUnclosedButton.Visibility = stillDisabled.Count > 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            UnclosedHintBanner.Visibility = Visibility.Visible;
+            return;
         }
 
         UnclosedHintBanner.Visibility = Visibility.Collapsed;
@@ -230,16 +250,30 @@ public partial class MainWindow : Window
             sanitizedId = "<프로필ID>";
 
         var rawExisting = ExistingOptionsTextBox.Text.Trim();
-        var hasDuplicateCommand = CommandTokenRegex.IsMatch(rawExisting);
-        CommandDuplicateWarningTextBlock.Visibility = hasDuplicateCommand ? Visibility.Visible : Visibility.Collapsed;
+        var match = CommandTokenRegex.Match(rawExisting);
+        CommandDuplicateWarningTextBlock.Visibility = match.Success ? Visibility.Visible : Visibility.Collapsed;
 
-        var cleanedExisting = hasDuplicateCommand
-            ? Regex.Replace(CommandTokenRegex.Replace(rawExisting, " "), @"\s+", " ").Trim()
-            : rawExisting;
+        string cmd;
+        if (match.Success)
+        {
+            // Keep tokens before %command% (e.g. another wrapper) before %command%, and tokens after it after %command%
+            var before = rawExisting[..match.Index].Trim();
+            var afterRaw = rawExisting[(match.Index + match.Length)..];
+            var after = Regex.Replace(CommandTokenRegex.Replace(afterRaw, " "), @"\s+", " ").Trim();
 
-        var cmd = $"\"{runnerPath}\" \"{sanitizedId}\" %command%";
-        if (!string.IsNullOrWhiteSpace(cleanedExisting))
-            cmd += $" {cleanedExisting}";
+            cmd = $"\"{runnerPath}\" \"{sanitizedId}\"";
+            if (!string.IsNullOrWhiteSpace(before))
+                cmd += $" {before}";
+            cmd += " %command%";
+            if (!string.IsNullOrWhiteSpace(after))
+                cmd += $" {after}";
+        }
+        else
+        {
+            cmd = $"\"{runnerPath}\" \"{sanitizedId}\" %command%";
+            if (!string.IsNullOrWhiteSpace(rawExisting))
+                cmd += $" {rawExisting}";
+        }
 
         LaunchOptionOutputTextBox.Text = cmd;
     }
@@ -499,17 +533,83 @@ public partial class MainWindow : Window
     private void SteamGamesComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isLoadingUi) return;
-        if (SteamGamesComboBox.SelectedItem is SteamGameInfo game)
+        if (SteamGamesComboBox.SelectedItem is not SteamGameInfo game)
+            return;
+
+        // Guard against accidentally overwriting an already-saved profile with a different game.
+        if (!string.IsNullOrWhiteSpace(_originalProfileId))
         {
-            _currentSteamAppId = game.AppId;
-            GameNameTextBox.Text = game.Name;
-            if (!_profileIdManuallyEdited || string.IsNullOrWhiteSpace(ProfileIdTextBox.Text))
+            var isSameGame =
+                (!string.IsNullOrWhiteSpace(_currentSteamAppId) &&
+                 _currentSteamAppId.Equals(game.AppId, StringComparison.OrdinalIgnoreCase)) ||
+                GameNameTextBox.Text.Trim().Equals(game.Name, StringComparison.OrdinalIgnoreCase);
+
+            if (!isSameGame)
             {
-                _isLoadingUi = true;
-                ProfileIdTextBox.Text = ProfileStorage.SanitizeProfileId(game.Name);
-                _isLoadingUi = false;
-                UpdateLaunchOptionOutput();
+                var currentLabel = string.IsNullOrWhiteSpace(GameNameTextBox.Text)
+                    ? _originalProfileId
+                    : GameNameTextBox.Text.Trim();
+
+                var choice = MessageBox.Show(
+                    this,
+                    $"현재 '{currentLabel}' ({_originalProfileId}.json) 프로필을 편집 중입니다.\n" +
+                    $"'{game.Name}'용 새 프로필로 전환할까요?\n\n" +
+                    "• 예: 새 프로필로 전환 (기존 프로필 유지)\n" +
+                    "• 아니오: 현재 프로필의 게임 정보만 변경\n" +
+                    "• 취소: 선택 되돌리기",
+                    "게임 변경 확인",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Question);
+
+                if (choice == MessageBoxResult.Cancel)
+                {
+                    _isLoadingUi = true;
+                    SteamGamesComboBox.SelectedItem = _selectedSteamGame;
+                    if (_selectedSteamGame == null)
+                        SteamGamesComboBox.Text = string.Empty;
+                    _isLoadingUi = false;
+                    return;
+                }
+
+                if (choice == MessageBoxResult.Yes)
+                {
+                    var sanitized = ProfileStorage.SanitizeProfileId(game.Name);
+                    var existingProfile = _profiles.FirstOrDefault(p =>
+                        (!string.IsNullOrWhiteSpace(p.SteamAppId) && p.SteamAppId == game.AppId) ||
+                        p.ProfileId.Equals(sanitized, StringComparison.OrdinalIgnoreCase));
+
+                    if (existingProfile != null)
+                    {
+                        ProfileListBox.SelectedItem = existingProfile;
+                        LoadProfileToEditor(existingProfile);
+                        SetStatus($"기존 '{existingProfile.GameName}' 프로필을 불러왔습니다.");
+                        return;
+                    }
+
+                    StartNewProfile();
+                    _isLoadingUi = true;
+                    SteamGamesComboBox.SelectedItem = game;
+                    _selectedSteamGame = game;
+                    _currentSteamAppId = game.AppId;
+                    GameNameTextBox.Text = game.Name;
+                    ProfileIdTextBox.Text = sanitized;
+                    _isLoadingUi = false;
+                    UpdateLaunchOptionOutput();
+                    SetStatus($"새 프로필 작성 중: {game.Name}");
+                    return;
+                }
             }
+        }
+
+        _selectedSteamGame = game;
+        _currentSteamAppId = game.AppId;
+        GameNameTextBox.Text = game.Name;
+        if (!_profileIdManuallyEdited || string.IsNullOrWhiteSpace(ProfileIdTextBox.Text))
+        {
+            _isLoadingUi = true;
+            ProfileIdTextBox.Text = ProfileStorage.SanitizeProfileId(game.Name);
+            _isLoadingUi = false;
+            UpdateLaunchOptionOutput();
         }
     }
 

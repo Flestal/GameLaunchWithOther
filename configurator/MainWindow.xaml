@@ -207,7 +207,7 @@
                                                FontSize="12"
                                                TextWrapping="Wrap"
                                                VerticalAlignment="Center"/>
-                                    <Button Grid.Column="1" Content="강제 종료 켜기" Padding="10,4" Margin="10,0,0,0" Click="EnableForceForUnclosedButton_Click"/>
+                                    <Button x:Name="EnableForceForUnclosedButton" Grid.Column="1" Content="강제 종료 켜기" Padding="10,4" Margin="10,0,0,0" Click="EnableForceForUnclosedButton_Click"/>
                                     <Button Grid.Column="2" Content="닫기" Padding="8,4" Margin="6,0,0,0" Click="DismissUnclosedHintButton_Click"/>
                                 </Grid>
                             </Border>
@@ -370,7 +370,7 @@
                                              TextChanged="ExistingOptionsTextBox_TextChanged"/>
                                     <TextBlock x:Name="CommandDuplicateWarningTextBlock"
                                                Visibility="Collapsed"
-                                               Text="기존 실행 옵션에 포함된 %command%는 중복을 막기 위해 자동으로 제거했습니다."
+                                               Text="기존 실행 옵션의 %command%를 기준으로 앞·뒤 옵션을 제자리에 합쳤습니다."
                                                Foreground="{StaticResource WarnText}"
                                                FontSize="11"
                                                Margin="2,4,0,0"/>

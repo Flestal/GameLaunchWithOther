@@ -391,16 +391,45 @@ fn run_with_own_launcher(
     );
 }
 
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Double all preceding backslashes, then escape the quote itself
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    // Double any trailing backslashes so they do not escape the closing quote
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 fn join_windows_args(args: &[OsString]) -> String {
     args.iter()
-        .map(|a| {
-            let s = a.to_string_lossy();
-            if s.is_empty() || s.contains([' ', '\t', '"']) {
-                format!("\"{}\"", s.replace('"', "\\\""))
-            } else {
-                s.into_owned()
-            }
-        })
+        .map(|a| quote_windows_arg(&a.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -592,7 +621,7 @@ fn close_launched_companions(
     }
 
     if targets.is_empty() {
-        update_unclosed_hints(runner_dir, profile_id, &[], skipped_running, logger);
+        update_unclosed_hints(runner_dir, profile_id, &[], &[], skipped_running, logger);
         return;
     }
 
@@ -616,8 +645,9 @@ fn close_launched_companions(
         thread::sleep(Duration::from_millis(120));
     }
 
-    // Step 3: Check final status per target, force-terminate only if enabled, and collect unclosed hints.
+    // Step 3: Check final status per target, force-terminate only if enabled, and collect hints.
     let mut unclosed_no_force_names: Vec<String> = Vec::new();
+    let mut terminate_failed_names: Vec<String> = Vec::new();
 
     for target in targets {
         match target {
@@ -645,10 +675,13 @@ fn close_launched_companions(
                             "Force-terminated '{}' (PID {pid}).",
                             item.name
                         )),
-                        Err(err) => logger.log(&format!(
-                            "Failed to terminate '{}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied).",
-                            item.name
-                        )),
+                        Err(err) => {
+                            logger.log(&format!(
+                                "Failed to terminate '{}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied).",
+                                item.name
+                            ));
+                            terminate_failed_names.push(item.name.clone());
+                        }
                     }
                 }
             }
@@ -671,13 +704,20 @@ fn close_launched_companions(
                     ));
                     unclosed_no_force_names.push(name);
                 } else {
+                    let mut any_failed = false;
                     for pid in remaining {
                         match win32::terminate_pid(pid) {
                             Ok(()) => logger.log(&format!("Force-terminated '{name}' (PID {pid}).")),
-                            Err(err) => logger.log(&format!(
-                                "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
-                            )),
+                            Err(err) => {
+                                logger.log(&format!(
+                                    "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
+                                ));
+                                any_failed = true;
+                            }
                         }
+                    }
+                    if any_failed {
+                        terminate_failed_names.push(name);
                     }
                 }
             }
@@ -688,18 +728,78 @@ fn close_launched_companions(
         runner_dir,
         profile_id,
         &unclosed_no_force_names,
+        &terminate_failed_names,
         skipped_running,
         logger,
     );
 }
 
-/// Persists (or clears) names of companion apps that remained alive after `WM_CLOSE` with `forceTerminate=false`
-/// into `runner_hints.json` so the configurator UI can notify the user next time they open the profile.
-/// Preserves existing hints for apps skipped via `skipIfRunning` so the hint is not lost on consecutive runs.
+#[derive(Debug, Default, Clone)]
+struct ProfileHints {
+    unclosed_no_force: Vec<String>,
+    terminate_failed: Vec<String>,
+}
+
+impl ProfileHints {
+    fn is_empty(&self) -> bool {
+        self.unclosed_no_force.is_empty() && self.terminate_failed.is_empty()
+    }
+}
+
+fn push_unique_ci(list: &mut Vec<String>, value: &str) {
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(value)) {
+        list.push(value.to_string());
+    }
+}
+
+fn parse_hints_file(raw: &str) -> BTreeMap<String, ProfileHints> {
+    let mut map = BTreeMap::new();
+    let Ok(root) = json::parse(raw) else {
+        return map;
+    };
+    let Some(obj) = root.as_object() else {
+        return map;
+    };
+
+    for (k, v) in obj {
+        let mut entry = ProfileHints::default();
+        if let Some(arr) = v.as_array() {
+            // Backward compatibility with legacy array format: {"ProfileId": ["App"]}
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    push_unique_ci(&mut entry.unclosed_no_force, s);
+                }
+            }
+        } else if let Some(hobj) = v.as_object() {
+            if let Some(arr) = hobj.get("unclosedNoForce").and_then(json::JsonValue::as_array) {
+                for x in arr {
+                    if let Some(s) = x.as_str() {
+                        push_unique_ci(&mut entry.unclosed_no_force, s);
+                    }
+                }
+            }
+            if let Some(arr) = hobj.get("terminateFailed").and_then(json::JsonValue::as_array) {
+                for x in arr {
+                    if let Some(s) = x.as_str() {
+                        push_unique_ci(&mut entry.terminate_failed, s);
+                    }
+                }
+            }
+        }
+        if !entry.is_empty() {
+            map.insert(k.clone(), entry);
+        }
+    }
+    map
+}
+
+/// Persists (or clears) companion close hints into `runner_hints.json`, distinguishing between
+/// tray apps left running with `forceTerminate=false` and elevated apps whose termination failed.
 fn update_unclosed_hints(
     runner_dir: &Path,
     profile_id: &str,
     unclosed_names: &[String],
+    terminate_failed_names: &[String],
     skipped_running: &HashSet<String>,
     logger: &Logger,
 ) {
@@ -708,41 +808,34 @@ fn update_unclosed_hints(
     }
 
     let hints_path = runner_dir.join("runner_hints.json");
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut map = fs::read_to_string(&hints_path)
+        .map(|raw| parse_hints_file(&raw))
+        .unwrap_or_default();
 
-    if let Ok(raw) = fs::read_to_string(&hints_path) {
-        if let Ok(root) = json::parse(&raw) {
-            if let Some(obj) = root.as_object() {
-                for (k, v) in obj {
-                    if let Some(arr) = v.as_array() {
-                        let names: Vec<String> = arr
-                            .iter()
-                            .filter_map(|x| x.as_str().map(ToString::to_string))
-                            .collect();
-                        if !names.is_empty() {
-                            map.insert(k.clone(), names);
-                        }
-                    }
-                }
+    let mut merged = ProfileHints::default();
+    if let Some(prev) = map.get(profile_id) {
+        for name in &prev.unclosed_no_force {
+            if skipped_running.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                push_unique_ci(&mut merged.unclosed_no_force, name);
+            }
+        }
+        for name in &prev.terminate_failed {
+            if skipped_running.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                push_unique_ci(&mut merged.terminate_failed, name);
             }
         }
     }
 
-    let mut merged: Vec<String> = Vec::new();
-    if let Some(prev_names) = map.get(profile_id) {
-        for prev in prev_names {
-            if skipped_running
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(prev))
-                && !merged.iter().any(|m| m.eq_ignore_ascii_case(prev))
-            {
-                merged.push(prev.clone());
-            }
-        }
+    for n in terminate_failed_names {
+        push_unique_ci(&mut merged.terminate_failed, n);
     }
     for n in unclosed_names {
-        if !merged.iter().any(|m| m.eq_ignore_ascii_case(n)) {
-            merged.push(n.clone());
+        if !merged
+            .terminate_failed
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(n))
+        {
+            push_unique_ci(&mut merged.unclosed_no_force, n);
         }
     }
 
@@ -781,19 +874,28 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
-fn serialize_hints_json(map: &BTreeMap<String, Vec<String>>) -> String {
+fn format_json_str_array(vals: &[String]) -> String {
+    let mut out = String::from("[");
+    for (j, v) in vals.iter().enumerate() {
+        if j > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&escape_json_str(v));
+    }
+    out.push(']');
+    out
+}
+
+fn serialize_hints_json(map: &BTreeMap<String, ProfileHints>) -> String {
     let mut out = String::from("{\n");
-    for (i, (k, vals)) in map.iter().enumerate() {
+    for (i, (k, hints)) in map.iter().enumerate() {
         out.push_str("  ");
         out.push_str(&escape_json_str(k));
-        out.push_str(": [");
-        for (j, v) in vals.iter().enumerate() {
-            if j > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&escape_json_str(v));
-        }
-        out.push(']');
+        out.push_str(": {\n    \"unclosedNoForce\": ");
+        out.push_str(&format_json_str_array(&hints.unclosed_no_force));
+        out.push_str(",\n    \"terminateFailed\": ");
+        out.push_str(&format_json_str_array(&hints.terminate_failed));
+        out.push_str("\n  }");
         if i + 1 < map.len() {
             out.push(',');
         }
@@ -801,4 +903,48 @@ fn serialize_hints_json(map: &BTreeMap<String, Vec<String>>) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_windows_args_with_trailing_backslashes_and_quotes() {
+        assert_eq!(quote_windows_arg("-dx11"), "-dx11");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\My Dir\"),
+            r#""C:\My Dir\\""#
+        );
+        assert_eq!(
+            quote_windows_arg(r#"foo\"bar"#),
+            r#""foo\\\"bar""#
+        );
+        assert_eq!(
+            quote_windows_arg(r"C:\My Dir\sub\\"),
+            r#""C:\My Dir\sub\\\\""#
+        );
+    }
+
+    #[test]
+    fn parses_legacy_and_structured_hints() {
+        let legacy = r#"{"DD": ["Borderless Gaming"]}"#;
+        let m1 = parse_hints_file(legacy);
+        assert_eq!(m1["DD"].unclosed_no_force, vec!["Borderless Gaming"]);
+        assert!(m1["DD"].terminate_failed.is_empty());
+
+        let mut m2 = BTreeMap::new();
+        m2.insert(
+            "WF".to_string(),
+            ProfileHints {
+                unclosed_no_force: vec!["TrayTool".to_string()],
+                terminate_failed: vec!["AdminTool".to_string()],
+            },
+        );
+        let serialized = serialize_hints_json(&m2);
+        let parsed = parse_hints_file(&serialized);
+        assert_eq!(parsed["WF"].unclosed_no_force, vec!["TrayTool"]);
+        assert_eq!(parsed["WF"].terminate_failed, vec!["AdminTool"]);
+    }
 }
