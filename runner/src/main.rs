@@ -17,12 +17,37 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use profile::{CompanionApp, GameProfile};
 
+enum GameProcess {
+    Child(Child),
+    Shell(win32::ShellProcess),
+}
+
+impl GameProcess {
+    fn wait(&mut self) {
+        match self {
+            GameProcess::Child(c) => {
+                let _ = c.wait();
+            }
+            GameProcess::Shell(s) => s.wait(),
+        }
+    }
+
+    fn has_exited(&mut self) -> bool {
+        match self {
+            GameProcess::Child(c) => matches!(c.try_wait(), Ok(Some(_))),
+            GameProcess::Shell(s) => s.has_exited(),
+        }
+    }
+}
+
 struct LaunchedCompanion {
     name: String,
-    exe_name: String,
+    track_exe_name: String,
+    explicit_process_name: bool,
     spawned_pid: Option<u32>,
     preexisting_pids: HashSet<u32>,
     close_on_exit: bool,
+    force_terminate: bool,
 }
 
 struct Logger {
@@ -99,7 +124,9 @@ fn main() {
 
     // Always ensure the game itself still launches even if profile loading failed.
     let Some(profile) = profile else {
-        let _ = spawn_and_wait_direct(game_exe, game_args, &logger);
+        if let Some(mut proc) = spawn_game_process(game_exe, game_args, &logger) {
+            proc.wait();
+        }
         return;
     };
 
@@ -110,15 +137,28 @@ fn main() {
     }
 }
 
-fn spawn_and_wait_direct(game_exe: &OsString, game_args: &[OsString], logger: &Logger) -> Option<i32> {
+/// Spawns the game or its launcher, falling back to `ShellExecuteExW` if UAC elevation is required.
+fn spawn_game_process(
+    game_exe: &OsString,
+    game_args: &[OsString],
+    logger: &Logger,
+) -> Option<GameProcess> {
     match Command::new(game_exe).args(game_args).spawn() {
-        Ok(mut child) => child.wait().ok().and_then(|s| s.code()),
+        Ok(child) => Some(GameProcess::Child(child)),
         Err(e) => {
             logger.log(&format!(
-                "Failed to spawn game '{}': {e}",
+                "Direct spawn failed for '{}' ({e}); retrying via ShellExecuteExW.",
                 game_exe.to_string_lossy()
             ));
-            None
+            let joined_args = join_windows_args(game_args);
+            let game_exe_str = game_exe.to_string_lossy();
+            match win32::shell_execute_process(&game_exe_str, &joined_args, "") {
+                Ok(shell_proc) => Some(GameProcess::Shell(shell_proc)),
+                Err(se) => {
+                    logger.log(&format!("Failed to launch game: {se}"));
+                    None
+                }
+            }
         }
     }
 }
@@ -136,15 +176,10 @@ fn run_direct_game(
         game_exe.to_string_lossy()
     ));
 
-    match Command::new(game_exe).args(game_args).spawn() {
-        Ok(mut child) => {
-            // Kernel WaitForSingleObject via std::process::Child::wait -> 0.00% CPU
-            let _ = child.wait();
-            logger.log("Direct game exited.");
-        }
-        Err(e) => {
-            logger.log(&format!("Failed to launch game: {e}"));
-        }
+    if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
+        // Kernel WaitForSingleObject -> 0.00% CPU (works for elevated games too via ShellProcess handle)
+        proc.wait();
+        logger.log("Direct game exited.");
     }
 
     close_launched_companions(&launched, logger);
@@ -188,40 +223,23 @@ fn run_with_own_launcher(
     ));
 
     let spawn_time = Instant::now();
-    let mut launcher_child: Option<Child> = match Command::new(game_exe).args(game_args).spawn() {
-        Ok(c) => Some(c),
-        Err(e) => {
-            logger.log(&format!(
-                "Direct launcher spawn failed ({e}); retrying via ShellExecuteExW."
-            ));
-            let joined_args = join_windows_args(game_args);
-            let game_exe_str = game_exe.to_string_lossy();
-            match win32::shell_execute(&game_exe_str, &joined_args, "") {
-                Ok(_) => None,
-                Err(se) => {
-                    logger.log(&format!("Failed to launch game launcher: {se}"));
-                    close_launched_companions(&launched, logger);
-                    return;
-                }
-            }
-        }
+    let Some(mut launcher_proc) = spawn_game_process(game_exe, game_args, logger) else {
+        close_launched_companions(&launched, logger);
+        return;
     };
 
     if !has_target {
         // No target game process specified -> wait for launcher to exit, do NOT auto-close companions.
         logger.log("No targetProcessName configured for own-launcher game; skipping auto-close.");
-        if let Some(mut child) = launcher_child {
-            let _ = child.wait();
-        }
+        launcher_proc.wait();
         return;
     }
 
     // Phase 1: Wait for the actual game process to appear.
-    // Many launchers (e.g., Steam bootstrapper -> updated Launcher.exe) spawn a new Launcher.exe PID
-    // and exit the original child immediately. Track BOTH the spawned child PID and any newly-started
-    // process matching `launcher_exe_name` so companions stay alive across launcher handoffs.
+    // Track BOTH the spawned launcher handle and any newly-started process matching `launcher_exe_name`
+    // so companions stay alive across launcher self-updates / handoffs.
     let configured_grace = Duration::from_secs(profile.launcher_grace_seconds);
-    let mut child_exited = launcher_child.is_none();
+    let mut child_exited = false;
     let mut launcher_exited_at: Option<(Instant, Duration)> = None;
     let mut target_detected = false;
 
@@ -232,13 +250,9 @@ fn run_with_own_launcher(
             break;
         }
 
-        if !child_exited {
-            if let Some(ref mut child) = launcher_child {
-                if let Ok(Some(_)) = child.try_wait() {
-                    child_exited = true;
-                    logger.log("Initial launcher child process exited.");
-                }
-            }
+        if !child_exited && launcher_proc.has_exited() {
+            child_exited = true;
+            logger.log("Initial launcher process exited.");
         }
 
         let same_name_alive = !launcher_exe_name.is_empty()
@@ -259,9 +273,6 @@ fn run_with_own_launcher(
         } else {
             match launcher_exited_at {
                 None => {
-                    // If the initial launcher vanished in <5s with no same-name process running,
-                    // it likely handed off to a differently-named launcher (e.g. EA/Ubisoft/stub);
-                    // use a longer grace window so companions stay open while that launcher runs.
                     let effective_grace = if spawn_time.elapsed() < Duration::from_secs(5) {
                         configured_grace.max(Duration::from_secs(180))
                     } else {
@@ -328,14 +339,21 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
             continue;
         }
         let path = Path::new(&app.path);
-        let exe_name = path
+        let file_exe_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
 
-        let preexisting: HashSet<u32> = if exe_name.to_ascii_lowercase().ends_with(".exe") {
-            win32::find_processes_by_name(&exe_name)
+        let explicit_process_name = !app.process_name.trim().is_empty();
+        let track_exe_name = if explicit_process_name {
+            app.process_name.clone()
+        } else {
+            file_exe_name.clone()
+        };
+
+        let preexisting: HashSet<u32> = if track_exe_name.to_ascii_lowercase().ends_with(".exe") {
+            win32::find_processes_by_name(&track_exe_name)
                 .into_iter()
                 .collect()
         } else {
@@ -344,8 +362,8 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
 
         if app.skip_if_running && !preexisting.is_empty() {
             logger.log(&format!(
-                "Skipping companion '{}' ({exe_name}): already running.",
-                app.name
+                "Skipping companion '{}' (track='{}'): already running.",
+                app.name, track_exe_name
             ));
             continue;
         }
@@ -360,8 +378,8 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
                 .unwrap_or_default()
         };
 
-        let is_direct_exe = exe_name.to_ascii_lowercase().ends_with(".exe");
-        let spawn_result = if is_direct_exe {
+        let is_direct_exe = file_exe_name.to_ascii_lowercase().ends_with(".exe");
+        let spawn_result: Result<Option<u32>, String> = if is_direct_exe {
             let mut cmd = Command::new(&app.path);
             if !working_dir.is_empty() {
                 cmd.current_dir(&working_dir);
@@ -372,30 +390,32 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
             match cmd.spawn() {
                 Ok(child) => Ok(Some(child.id())),
                 Err(e) => {
-                    // Fallback to ShellExecuteExW (handles UAC elevation error 740, etc.)
                     logger.log(&format!(
                         "Direct spawn failed for '{}' ({e}); retrying via ShellExecuteExW.",
                         app.name
                     ));
-                    win32::shell_execute(&app.path, &app.arguments, &working_dir)
+                    win32::shell_execute_process(&app.path, &app.arguments, &working_dir)
+                        .map(|sp| sp.pid())
                 }
             }
         } else {
-            win32::shell_execute(&app.path, &app.arguments, &working_dir)
+            win32::shell_execute_process(&app.path, &app.arguments, &working_dir).map(|sp| sp.pid())
         };
 
         match spawn_result {
             Ok(pid) => {
                 logger.log(&format!(
-                    "Launched companion '{}' (pid={pid:?}, close_on_exit={}).",
-                    app.name, app.close_on_exit
+                    "Launched companion '{}' (pid={pid:?}, track='{}', close_on_exit={}, force_terminate={}).",
+                    app.name, track_exe_name, app.close_on_exit, app.force_terminate
                 ));
                 launched.push(LaunchedCompanion {
                     name: app.name.clone(),
-                    exe_name,
+                    track_exe_name,
+                    explicit_process_name,
                     spawned_pid: pid,
                     preexisting_pids: preexisting,
                     close_on_exit: app.close_on_exit,
+                    force_terminate: app.force_terminate,
                 });
             }
             Err(e) => {
@@ -408,35 +428,90 @@ fn launch_companions(companions: &[CompanionApp], logger: &Logger) -> Vec<Launch
 }
 
 fn close_launched_companions(launched: &[LaunchedCompanion], logger: &Logger) {
-    let mut pids_to_close = HashSet::new();
+    let mut graceful_only_pids = HashSet::new();
+    let mut force_allowed_pids = HashSet::new();
 
     for item in launched {
         if !item.close_on_exit {
             continue;
         }
 
-        if let Some(pid) = item.spawned_pid {
-            if win32::is_pid_alive(pid) {
-                pids_to_close.insert(pid);
+        let target_set = if item.force_terminate {
+            &mut force_allowed_pids
+        } else {
+            &mut graceful_only_pids
+        };
+
+        // If the companion is a normal single-process app (no explicit wrapper processName)
+        // and the exact PID we spawned is still alive, close ONLY that PID so we never kill
+        // another instance of the same .exe that the user manually opened during the game.
+        let direct_pid_alive = item.spawned_pid.filter(|&pid| win32::is_pid_alive(pid));
+        if !item.explicit_process_name {
+            if let Some(pid) = direct_pid_alive {
+                target_set.insert(pid);
+                logger.log(&format!(
+                    "Queued companion '{}' PID {pid} for exit (force={}).",
+                    item.name, item.force_terminate
+                ));
+                continue;
             }
         }
 
-        // Also catch newly spawned instances of the same executable (e.g., launcher/wrapper or Electron companions),
-        // while strictly excluding any PIDs that were already running before launch.
-        if item.exe_name.to_ascii_lowercase().ends_with(".exe") {
-            for pid in win32::find_processes_by_name(&item.exe_name) {
-                if !item.preexisting_pids.contains(&pid) {
-                    pids_to_close.insert(pid);
+        // Fallback for wrapper/stub/multi-process companions (e.g., Discord Update.exe -> Discord.exe)
+        // or when spawned_pid already exited: close newly-started PIDs matching `track_exe_name`.
+        let mut matched = Vec::new();
+        if let Some(pid) = direct_pid_alive {
+            target_set.insert(pid);
+            matched.push(pid);
+        }
+        if item.track_exe_name.to_ascii_lowercase().ends_with(".exe") {
+            for pid in win32::find_processes_by_name(&item.track_exe_name) {
+                if !item.preexisting_pids.contains(&pid) && target_set.insert(pid) {
+                    matched.push(pid);
                 }
             }
         }
 
-        logger.log(&format!("Queued companion '{}' for exit.", item.name));
+        logger.log(&format!(
+            "Queued companion '{}' (track='{}', pids={matched:?}, force={}).",
+            item.name, item.track_exe_name, item.force_terminate
+        ));
     }
 
-    if !pids_to_close.is_empty() {
-        logger.log(&format!("Closing companion PIDs: {pids_to_close:?}"));
-        win32::close_pids_gracefully(&pids_to_close, Duration::from_secs(3));
-        logger.log("Companion cleanup complete.");
+    if !graceful_only_pids.is_empty() {
+        let report = win32::close_pids(&graceful_only_pids, Duration::from_secs(3), false);
+        log_close_report("WM_CLOSE only", &report, logger);
+    }
+
+    if !force_allowed_pids.is_empty() {
+        let report = win32::close_pids(&force_allowed_pids, Duration::from_secs(3), true);
+        log_close_report("WM_CLOSE + force", &report, logger);
+    }
+}
+
+fn log_close_report(mode: &str, report: &win32::CloseReport, logger: &Logger) {
+    if !report.closed_gracefully.is_empty() {
+        logger.log(&format!(
+            "[{mode}] Closed gracefully: {:?}",
+            report.closed_gracefully
+        ));
+    }
+    if !report.force_terminated.is_empty() {
+        logger.log(&format!(
+            "[{mode}] Force-terminated: {:?}",
+            report.force_terminated
+        ));
+    }
+    if !report.skipped_force.is_empty() {
+        logger.log(&format!(
+            "[{mode}] Still running after WM_CLOSE (forceTerminate=false): {:?}",
+            report.skipped_force
+        ));
+    }
+    if !report.failed.is_empty() {
+        logger.log(&format!(
+            "[{mode}] Failed to terminate (pid, win32_err): {:?} (err=5 means access denied / elevated app)",
+            report.failed
+        ));
     }
 }

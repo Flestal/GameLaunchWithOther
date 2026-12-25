@@ -9,8 +9,10 @@ pub struct CompanionApp {
     pub path: String,
     pub arguments: String,
     pub working_directory: String,
+    pub process_name: String,
     pub enabled: bool,
     pub close_on_exit: bool,
+    pub force_terminate: bool,
     pub skip_if_running: bool,
 }
 
@@ -83,8 +85,10 @@ impl GameProfile {
                         path,
                         arguments: c_str("arguments"),
                         working_directory: c_str("workingDirectory"),
+                        process_name: normalize_exe_name(&c_str("processName")),
                         enabled: c_bool("enabled", true),
                         close_on_exit: c_bool("closeOnExit", true),
+                        force_terminate: c_bool("forceTerminate", false),
                         skip_if_running: c_bool("skipIfRunning", true),
                     });
                 }
@@ -145,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_profile_json() {
+    fn parses_profile_json_with_process_name_and_force_terminate() {
         let json = r#"{
             "version": 1,
             "profileId": "DarkestDungeon",
@@ -156,13 +160,21 @@ mod tests {
             "launcherGraceSeconds": 30,
             "companions": [
                 {
-                    "name": "Borderless Gaming",
-                    "path": "C:\\BG\\BorderlessGaming.exe",
-                    "arguments": "-silent",
-                    "workingDirectory": "C:\\BG",
+                    "name": "Discord",
+                    "path": "C:\\Users\\test\\AppData\\Local\\Discord\\Update.exe",
+                    "arguments": "--processStart Discord.exe",
+                    "workingDirectory": "C:\\Users\\test\\AppData\\Local\\Discord",
+                    "processName": "Discord",
                     "enabled": true,
                     "closeOnExit": true,
+                    "forceTerminate": true,
                     "skipIfRunning": true
+                },
+                {
+                    "name": "OBS",
+                    "path": "C:\\OBS\\obs64.exe",
+                    "enabled": true,
+                    "closeOnExit": true
                 }
             ]
         }"#;
@@ -172,7 +184,10 @@ mod tests {
         assert_eq!(p.target_process_name, "Warframe.x64.exe");
         assert!(p.launch_companions_when_target_starts);
         assert_eq!(p.launcher_grace_seconds, 30);
-        assert_eq!(p.companions.len(), 1);
-        assert_eq!(p.companions[0].arguments, "-silent");
+        assert_eq!(p.companions.len(), 2);
+        assert_eq!(p.companions[0].process_name, "Discord.exe");
+        assert!(p.companions[0].force_terminate);
+        assert_eq!(p.companions[1].process_name, "");
+        assert!(!p.companions[1].force_terminate);
     }
 }

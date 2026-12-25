@@ -159,8 +159,10 @@ public partial class MainWindow : Window
                     Path = c.Path,
                     Arguments = c.Arguments,
                     WorkingDirectory = c.WorkingDirectory,
+                    ProcessName = c.ProcessName ?? string.Empty,
                     Enabled = c.Enabled,
                     CloseOnExit = c.CloseOnExit,
+                    ForceTerminate = c.ForceTerminate,
                     SkipIfRunning = c.SkipIfRunning
                 });
             }
@@ -260,20 +262,59 @@ public partial class MainWindow : Window
             Companions = _companions.ToList()
         };
 
+        var oldProfileId = _originalProfileId;
+        var isRenaming = !string.IsNullOrWhiteSpace(oldProfileId) &&
+            !oldProfileId.Equals(profile.ProfileId, StringComparison.OrdinalIgnoreCase);
+        var isNewProfile = string.IsNullOrWhiteSpace(oldProfileId);
+
+        var targetPath = ProfileStorage.GetProfilePath(_baseDir, profile.ProfileId);
+        if ((isNewProfile || isRenaming) && File.Exists(targetPath))
+        {
+            var confirm = MessageBox.Show(
+                this,
+                $"이미 '{profile.ProfileId}' 프로필이 존재합니다.\n기존 프로필을 덮어쓰시겠습니까?",
+                "덮어쓰기 확인",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirm != MessageBoxResult.Yes)
+                return;
+        }
+
         try
         {
-            // If renamed, remove old profile file cleanly
-            if (!string.IsNullOrWhiteSpace(_originalProfileId) &&
-                !_originalProfileId.Equals(profile.ProfileId, StringComparison.OrdinalIgnoreCase))
+            // Save the new/updated profile FIRST before deleting any renamed old file so a save error never loses data.
+            var savedPath = ProfileStorage.Save(_baseDir, profile);
+
+            if (isRenaming && !string.IsNullOrWhiteSpace(oldProfileId))
             {
-                ProfileStorage.Delete(_baseDir, _originalProfileId);
+                try
+                {
+                    ProfileStorage.Delete(_baseDir, oldProfileId);
+                }
+                catch
+                {
+                    // Non-fatal: new profile is already safely saved
+                }
             }
 
-            var savedPath = ProfileStorage.Save(_baseDir, profile);
             _originalProfileId = profile.ProfileId;
             ReloadProfiles(profile.ProfileId);
             UpdateLaunchOptionOutput();
-            SetStatus($"저장 완료: {savedPath}");
+
+            if (isRenaming)
+            {
+                SetStatus($"프로필 ID 변경 저장 완료 ({oldProfileId} → {profile.ProfileId}) - 스팀 실행 옵션을 다시 복사해 적용하세요.");
+                MessageBox.Show(
+                    this,
+                    $"프로필 ID가 '{oldProfileId}'에서 '{profile.ProfileId}'(으)로 변경되었습니다.\n\n스팀 게임 속성 → 일반 → 실행 옵션에 새 실행 옵션을 다시 복사해 붙여넣어 주세요.",
+                    "스팀 실행 옵션 업데이트 필요",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            else
+            {
+                SetStatus($"저장 완료: {savedPath}");
+            }
         }
         catch (Exception ex)
         {

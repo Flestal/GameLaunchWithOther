@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="GameLaunchWithOther - 스팀 동시 실행 설정기"
         Icon="pack://application:,,,/app.ico"
-        Width="1080" Height="760"
-        MinWidth="900" MinHeight="650"
+        Width="1160" Height="770"
+        MinWidth="960" MinHeight="650"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgPrimary}"
         KeyDown="Window_KeyDown">
@@ -216,14 +216,17 @@
                                       MinHeight="135"
                                       MaxHeight="220"
                                       SelectionMode="Extended">
-                                <DataGrid.ColumnHeaderStyle>
-                                    <Style TargetType="DataGridColumnHeader">
+                                <DataGrid.Resources>
+                                    <Style x:Key="DarkColumnHeaderStyle" TargetType="DataGridColumnHeader">
                                         <Setter Property="Background" Value="#1E2B3B"/>
                                         <Setter Property="Foreground" Value="#AFC3DB"/>
                                         <Setter Property="Padding" Value="8,6"/>
                                         <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
                                         <Setter Property="BorderThickness" Value="0,0,1,1"/>
                                     </Style>
+                                </DataGrid.Resources>
+                                <DataGrid.ColumnHeaderStyle>
+                                    <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource DarkColumnHeaderStyle}"/>
                                 </DataGrid.ColumnHeaderStyle>
                                 <DataGrid.CellStyle>
                                     <Style TargetType="DataGridCell">
@@ -233,12 +236,26 @@
                                     </Style>
                                 </DataGrid.CellStyle>
                                 <DataGrid.Columns>
-                                    <DataGridCheckBoxColumn Header="활성" Binding="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" Width="46"/>
-                                    <DataGridTextColumn Header="이름" Binding="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Width="140"/>
+                                    <DataGridCheckBoxColumn Header="활성" Binding="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" Width="44"/>
+                                    <DataGridTextColumn Header="이름" Binding="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Width="120"/>
                                     <DataGridTextColumn Header="실행 경로" Binding="{Binding Path, UpdateSourceTrigger=PropertyChanged}" Width="*"/>
-                                    <DataGridTextColumn Header="인자(선택)" Binding="{Binding Arguments, UpdateSourceTrigger=PropertyChanged}" Width="110"/>
-                                    <DataGridCheckBoxColumn Header="종료 시 닫기" Binding="{Binding CloseOnExit, UpdateSourceTrigger=PropertyChanged}" Width="86"/>
-                                    <DataGridCheckBoxColumn Header="중복 방지" Binding="{Binding SkipIfRunning, UpdateSourceTrigger=PropertyChanged}" Width="72"/>
+                                    <DataGridTextColumn Header="인자(선택)" Binding="{Binding Arguments, UpdateSourceTrigger=PropertyChanged}" Width="95"/>
+                                    <DataGridTextColumn Header="프로세스명(선택)" Binding="{Binding ProcessName, UpdateSourceTrigger=PropertyChanged}" Width="118">
+                                        <DataGridTextColumn.HeaderStyle>
+                                            <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource DarkColumnHeaderStyle}">
+                                                <Setter Property="ToolTip" Value="스텁/래퍼 앱일 때 실제 .exe 이름을 입력합니다. 비워두면 실행 파일명을 사용합니다."/>
+                                            </Style>
+                                        </DataGridTextColumn.HeaderStyle>
+                                    </DataGridTextColumn>
+                                    <DataGridCheckBoxColumn Header="종료 시 닫기" Binding="{Binding CloseOnExit, UpdateSourceTrigger=PropertyChanged}" Width="82"/>
+                                    <DataGridCheckBoxColumn Header="강제 종료" Binding="{Binding ForceTerminate, UpdateSourceTrigger=PropertyChanged}" Width="68">
+                                        <DataGridCheckBoxColumn.HeaderStyle>
+                                            <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource DarkColumnHeaderStyle}">
+                                                <Setter Property="ToolTip" Value="체크 해제 시 정상 종료 신호(WM_CLOSE)만 전송합니다. 트레이로 숨는 앱을 강제로 닫고 싶을 때만 체크하세요."/>
+                                            </Style>
+                                        </DataGridCheckBoxColumn.HeaderStyle>
+                                    </DataGridCheckBoxColumn>
+                                    <DataGridCheckBoxColumn Header="중복 방지" Binding="{Binding SkipIfRunning, UpdateSourceTrigger=PropertyChanged}" Width="68"/>
                                 </DataGrid.Columns>
                             </DataGrid>
                         </StackPanel>

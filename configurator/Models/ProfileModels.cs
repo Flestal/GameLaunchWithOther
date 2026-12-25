@@ -9,8 +9,10 @@ public class CompanionApp : INotifyPropertyChanged
     private string _path = string.Empty;
     private string _arguments = string.Empty;
     private string _workingDirectory = string.Empty;
+    private string _processName = string.Empty;
     private bool _enabled = true;
     private bool _closeOnExit = true;
+    private bool _forceTerminate = false;
     private bool _skipIfRunning = true;
 
     public string Name
@@ -37,6 +39,12 @@ public class CompanionApp : INotifyPropertyChanged
         set => SetField(ref _workingDirectory, value);
     }
 
+    public string ProcessName
+    {
+        get => _processName;
+        set => SetField(ref _processName, value);
+    }
+
     public bool Enabled
     {
         get => _enabled;
@@ -47,6 +55,12 @@ public class CompanionApp : INotifyPropertyChanged
     {
         get => _closeOnExit;
         set => SetField(ref _closeOnExit, value);
+    }
+
+    public bool ForceTerminate
+    {
+        get => _forceTerminate;
+        set => SetField(ref _forceTerminate, value);
     }
 
     public bool SkipIfRunning

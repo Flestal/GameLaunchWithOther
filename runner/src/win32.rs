@@ -75,6 +75,7 @@ extern "system" {
     fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
     fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) -> BOOL;
     fn GetProcessId(Process: HANDLE) -> DWORD;
+    fn GetLastError() -> DWORD;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
 }
 
@@ -108,6 +109,98 @@ pub fn show_info_message(title: &str, text: &str) {
             w_title.as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
+    }
+}
+
+/// Owned handle to a process spawned via `ShellExecuteExW` (supports UAC elevation).
+pub struct ShellProcess {
+    handle: HANDLE,
+    pid: Option<u32>,
+}
+
+impl ShellProcess {
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Waits via kernel `WaitForSingleObject` (0% CPU) if a handle was returned.
+    pub fn wait(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                WaitForSingleObject(self.handle, INFINITE);
+            }
+        }
+    }
+
+    /// Returns `true` if the process has exited (or no handle was available).
+    pub fn has_exited(&self) -> bool {
+        if self.handle.is_null() {
+            return true;
+        }
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for ShellProcess {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
+/// Launches a program via `ShellExecuteExW` (supports UAC elevation, .lnk, .bat, etc.)
+/// and retains `hProcess` so the caller can wait on elevated processes with 0% CPU.
+pub fn shell_execute_process(
+    file: &str,
+    args: &str,
+    working_dir: &str,
+) -> Result<ShellProcess, String> {
+    let w_file = to_wide_null(file);
+    let w_args = if args.trim().is_empty() {
+        None
+    } else {
+        Some(to_wide_null(args))
+    };
+    let w_dir = if working_dir.trim().is_empty() {
+        None
+    } else {
+        Some(to_wide_null(working_dir))
+    };
+
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as DWORD;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = null();
+        info.lpFile = w_file.as_ptr();
+        info.lpParameters = w_args.as_ref().map_or(null(), |v| v.as_ptr());
+        info.lpDirectory = w_dir.as_ref().map_or(null(), |v| v.as_ptr());
+        info.nShow = SW_SHOWNORMAL;
+
+        if ShellExecuteExW(&mut info) == 0 {
+            let err = GetLastError();
+            return Err(format!("ShellExecuteExW failed for '{file}' (err={err})"));
+        }
+
+        let pid = if !info.hProcess.is_null() {
+            let p = GetProcessId(info.hProcess);
+            if p != 0 {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(ShellProcess {
+            handle: info.hProcess,
+            pid,
+        })
     }
 }
 
@@ -175,8 +268,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 /// Waits for `pid` to exit using kernel `WaitForSingleObject` (0% CPU).
-/// Returns `true` if successfully waited via handle, `false` if `OpenProcess(SYNCHRONIZE)` was denied
-/// (for instance, due to kernel anti-cheat protection).
+/// Returns `true` if successfully waited via handle, `false` if `OpenProcess(SYNCHRONIZE)` was denied.
 pub fn wait_for_pid_kernel(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(SYNCHRONIZE, 0, pid);
@@ -218,51 +310,6 @@ pub fn wait_for_process_name_exit(exe_name: &str) {
     }
 }
 
-/// Launches a program via `ShellExecuteExW` (supports UAC elevation, .lnk, .bat, etc.).
-/// Returns `Ok(Some(pid))` if a process handle was obtained, `Ok(None)` if shell handled it without a PID.
-pub fn shell_execute(file: &str, args: &str, working_dir: &str) -> Result<Option<u32>, String> {
-    let w_file = to_wide_null(file);
-    let w_args = if args.trim().is_empty() {
-        None
-    } else {
-        Some(to_wide_null(args))
-    };
-    let w_dir = if working_dir.trim().is_empty() {
-        None
-    } else {
-        Some(to_wide_null(working_dir))
-    };
-
-    unsafe {
-        let mut info: SHELLEXECUTEINFOW = zeroed();
-        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as DWORD;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = null();
-        info.lpFile = w_file.as_ptr();
-        info.lpParameters = w_args.as_ref().map_or(null(), |v| v.as_ptr());
-        info.lpDirectory = w_dir.as_ref().map_or(null(), |v| v.as_ptr());
-        info.nShow = SW_SHOWNORMAL;
-
-        if ShellExecuteExW(&mut info) == 0 {
-            return Err(format!("ShellExecuteExW failed for '{file}'"));
-        }
-
-        let pid = if !info.hProcess.is_null() {
-            let p = GetProcessId(info.hProcess);
-            CloseHandle(info.hProcess);
-            if p != 0 {
-                Some(p)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Ok(pid)
-    }
-}
-
 struct EnumCloseCtx {
     target_pids: HashSet<u32>,
 }
@@ -277,10 +324,20 @@ unsafe extern "system" fn enum_windows_close_cb(hwnd: HWND, lparam: LPARAM) -> B
     1
 }
 
-/// Gracefully closes target PIDs via WM_CLOSE first, waits up to `grace`, then force-terminates remaining PIDs.
-pub fn close_pids_gracefully(pids: &HashSet<u32>, grace: Duration) {
+#[derive(Debug, Default)]
+pub struct CloseReport {
+    pub closed_gracefully: Vec<u32>,
+    pub force_terminated: Vec<u32>,
+    pub skipped_force: Vec<u32>,
+    pub failed: Vec<(u32, u32)>,
+}
+
+/// Gracefully closes target PIDs via WM_CLOSE first and waits up to `grace`.
+/// Only force-terminates remaining PIDs if `force_terminate` is true; reports detailed outcome.
+pub fn close_pids(pids: &HashSet<u32>, grace: Duration, force_terminate: bool) -> CloseReport {
+    let mut report = CloseReport::default();
     if pids.is_empty() {
-        return;
+        return report;
     }
 
     let ctx = EnumCloseCtx {
@@ -291,23 +348,44 @@ pub fn close_pids_gracefully(pids: &HashSet<u32>, grace: Duration) {
     }
 
     let deadline = Instant::now() + grace;
-    loop {
-        let remaining: Vec<u32> = pids.iter().copied().filter(|&p| is_pid_alive(p)).collect();
-        if remaining.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            for pid in remaining {
-                unsafe {
-                    let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                    if !h.is_null() {
-                        TerminateProcess(h, 0);
-                        CloseHandle(h);
-                    }
-                }
-            }
-            return;
+    let remaining: Vec<u32> = loop {
+        let alive: Vec<u32> = pids.iter().copied().filter(|&p| is_pid_alive(p)).collect();
+        if alive.is_empty() || Instant::now() >= deadline {
+            break alive;
         }
         thread::sleep(Duration::from_millis(120));
+    };
+
+    let remaining_set: HashSet<u32> = remaining.iter().copied().collect();
+    for &pid in pids {
+        if !remaining_set.contains(&pid) {
+            report.closed_gracefully.push(pid);
+        }
     }
+
+    for pid in remaining {
+        if !force_terminate {
+            report.skipped_force.push(pid);
+            continue;
+        }
+
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                let err = GetLastError();
+                report.failed.push((pid, err));
+                continue;
+            }
+            let ok = TerminateProcess(h, 0);
+            let err = if ok == 0 { GetLastError() } else { 0 };
+            CloseHandle(h);
+            if ok != 0 {
+                report.force_terminated.push(pid);
+            } else {
+                report.failed.push((pid, err));
+            }
+        }
+    }
+
+    report
 }
