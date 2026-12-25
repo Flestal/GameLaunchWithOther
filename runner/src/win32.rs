@@ -36,6 +36,9 @@ const WM_CLOSE: UINT = 0x0010;
 const MB_OK: UINT = 0x0000_0000;
 const MB_ICONINFORMATION: UINT = 0x0000_0040;
 const SEE_MASK_NOCLOSEPROCESS: DWORD = 0x0000_0040;
+const SEE_MASK_NOASYNC: DWORD = 0x0000_0100;
+const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+const COINIT_DISABLE_OLE1DDE: DWORD = 0x4;
 const SW_SHOWNORMAL: i32 = 1;
 
 #[repr(C)]
@@ -201,6 +204,12 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> BOOL;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pvReserved: *mut core::ffi::c_void, dwCoInit: DWORD) -> i32;
+    fn CoUninitialize();
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -633,17 +642,30 @@ pub fn shell_execute_process(
     };
 
     unsafe {
+        // Per Win32 ShellExecuteExW docs: initialize STA COM + pass SEE_MASK_NOASYNC when called
+        // from a short-lived worker thread so shell/DDE/UAC launches never get dropped on thread exit.
+        let co_hr = CoInitializeEx(
+            null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        let need_co_uninit = co_hr >= 0;
+
         let mut info: SHELLEXECUTEINFOW = zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as DWORD;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
         info.lpVerb = null();
         info.lpFile = w_file.as_ptr();
         info.lpParameters = w_args.as_ref().map_or(null(), |v| v.as_ptr());
         info.lpDirectory = w_dir.as_ref().map_or(null(), |v| v.as_ptr());
         info.nShow = SW_SHOWNORMAL;
 
-        if ShellExecuteExW(&mut info) == 0 {
-            let err = GetLastError();
+        let ok = ShellExecuteExW(&mut info);
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        if need_co_uninit {
+            CoUninitialize();
+        }
+
+        if ok == 0 {
             return Err(format!("ShellExecuteExW failed for '{file}' (err={err})"));
         }
 

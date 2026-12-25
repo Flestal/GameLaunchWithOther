@@ -975,10 +975,11 @@ enum CloseTarget {
         pids: Vec<(u32, u64)>,
         force_terminate: bool,
     },
-    /// Newly-spawned PIDs for wrapper/stub/multi-process companions (e.g. Discord Update.exe -> Discord.exe).
+    /// Newly-spawned `(pid, creation_time)` pairs for wrapper/stub/multi-process companions
+    /// (e.g. Discord Update.exe -> Discord.exe), verified before force-termination.
     TrackedPids {
         companion_idx: usize,
-        pids: Vec<u32>,
+        pids: Vec<(u32, Option<u64>)>,
         force_terminate: bool,
     },
 }
@@ -1143,6 +1144,17 @@ fn close_launched_companions(
         }
 
         if !candidate_pids.is_empty() {
+            let tracked_pairs: Vec<(u32, Option<u64>)> = candidate_pids
+                .iter()
+                .map(|&pid| {
+                    let ct = if Some(pid) == root_pid {
+                        root_created
+                    } else {
+                        win32::get_process_creation_time(pid)
+                    };
+                    (pid, ct)
+                })
+                .collect();
             for &pid in &candidate_pids {
                 all_wm_close_pids.insert(pid);
             }
@@ -1152,10 +1164,64 @@ fn close_launched_companions(
             ));
             targets.push(CloseTarget::TrackedPids {
                 companion_idx: idx,
-                pids: candidate_pids,
+                pids: tracked_pairs,
                 force_terminate: item.force_terminate,
             });
         }
+    }
+
+    // Atomically re-check under the state mutex whether another game claimed any queued PID in the
+    // brief gap before setting `closingBy`; drop any newly-shared PIDs from our shutdown targets.
+    let mut newly_shared_pids: HashSet<u32> = HashSet::new();
+    {
+        let _lock = win32::lock_state_mutex();
+        let mut s = load_and_prune_state(runner_dir);
+        let mut changed = false;
+        let closer = OwnerRef {
+            pid: my_pid,
+            created: my_created,
+        };
+        for entry in &mut s {
+            if all_wm_close_pids.contains(&entry.pid) {
+                prune_dead_owners(&mut entry.owners);
+                if has_other_live_owner(entry, my_pid, my_created) {
+                    newly_shared_pids.insert(entry.pid);
+                } else if entry.closing_by.as_ref() != Some(&closer) {
+                    entry.closing_by = Some(closer.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            save_state(runner_dir, &s, logger);
+        }
+    }
+
+    if !newly_shared_pids.is_empty() {
+        logger.log(&format!(
+            "Skipping PIDs {newly_shared_pids:?}: claimed by another active game before close."
+        ));
+        for &pid in &newly_shared_pids {
+            all_wm_close_pids.remove(&pid);
+        }
+        targets.retain_mut(|t| match t {
+            CloseTarget::DirectHandle { pid, .. } => !newly_shared_pids.contains(pid),
+            CloseTarget::ReclaimedPids { pids, .. } => {
+                pids.retain(|(p, _)| !newly_shared_pids.contains(p));
+                !pids.is_empty()
+            }
+            CloseTarget::TrackedPids { pids, .. } => {
+                // Skip whole multi-process companion if any of its PIDs was claimed
+                if pids.iter().any(|(p, _)| newly_shared_pids.contains(p)) {
+                    for (p, _) in pids.iter() {
+                        all_wm_close_pids.remove(p);
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+        });
     }
 
     if targets.is_empty() {
@@ -1169,27 +1235,6 @@ fn close_launched_companions(
             logger,
         );
         return;
-    }
-
-    // Mark all PIDs we are about to close with `closingBy: {my_pid, my_created}` in runner_state.json
-    // so another runner knows we are actively closing them (and ignores stale marks if we crash).
-    {
-        let _lock = win32::lock_state_mutex();
-        let mut s = load_and_prune_state(runner_dir);
-        let mut changed = false;
-        let closer = OwnerRef {
-            pid: my_pid,
-            created: my_created,
-        };
-        for entry in &mut s {
-            if all_wm_close_pids.contains(&entry.pid) && entry.closing_by.as_ref() != Some(&closer) {
-                entry.closing_by = Some(closer.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            save_state(runner_dir, &s, logger);
-        }
     }
 
     // Step 1: Send WM_CLOSE to visible windows first (falling back to hidden windows only if none are visible).
@@ -1206,7 +1251,10 @@ fn close_launched_companions(
             CloseTarget::ReclaimedPids { pids, .. } => pids
                 .iter()
                 .any(|&(p, ct)| is_pid_same_instance(p, ct)),
-            CloseTarget::TrackedPids { pids, .. } => pids.iter().any(|&p| win32::is_pid_alive(p)),
+            CloseTarget::TrackedPids { pids, .. } => pids.iter().any(|&(p, ct)| match ct {
+                Some(expected) => is_pid_same_instance(p, expected),
+                None => win32::is_pid_alive(p),
+            }),
         });
 
         if !any_alive || Instant::now() >= deadline {
@@ -1330,10 +1378,14 @@ fn close_launched_companions(
             } => {
                 let name = launched[companion_idx].name.clone();
                 let track_exe = launched[companion_idx].track_exe_name.clone();
-                let mut remaining: Vec<u32> = Vec::new();
-                for pid in pids {
-                    if win32::is_pid_alive(pid) {
-                        remaining.push(pid);
+                let mut remaining: Vec<(u32, Option<u64>)> = Vec::new();
+                for (pid, ct) in pids {
+                    let alive = match ct {
+                        Some(expected) => is_pid_same_instance(pid, expected),
+                        None => win32::is_pid_alive(pid),
+                    };
+                    if alive {
+                        remaining.push((pid, ct));
                     } else {
                         closed_pids.insert(pid);
                     }
@@ -1343,23 +1395,34 @@ fn close_launched_companions(
                     logger.log(&format!("Closed '{name}' gracefully via WM_CLOSE."));
                 } else if !force_terminate {
                     logger.log(&format!(
-                        "'{name}' (PIDs {remaining:?}) stayed running after WM_CLOSE (forceTerminate=false; likely tray app)."
+                        "'{name}' (PIDs {:?}) stayed running after WM_CLOSE (forceTerminate=false; likely tray app).",
+                        remaining.iter().map(|(p, _)| *p).collect::<Vec<_>>()
                     ));
                     unclosed_no_force_names.push(name);
-                    for pid in remaining {
+                    for (pid, _) in remaining {
                         surviving_for_state.push((pid, track_exe.clone()));
                     }
                 } else {
                     let mut any_failed = false;
-                    for pid in remaining {
+                    for (pid, ct) in remaining {
+                        // Re-verify creation_time immediately before TerminateProcess to rule out PID reuse
+                        if let Some(expected) = ct {
+                            if !is_pid_same_instance(pid, expected) {
+                                closed_pids.insert(pid);
+                                continue;
+                            }
+                        }
                         match win32::terminate_pid(pid) {
                             Ok(()) => {
                                 logger.log(&format!("Force-terminated '{name}' (PID {pid})."));
                                 closed_pids.insert(pid);
                             }
                             Err(err) => {
-                                if !win32::is_pid_alive(pid) {
-                                    // Sibling process already exited when another process in the group closed (e.g. err=87)
+                                let still_same = match ct {
+                                    Some(expected) => is_pid_same_instance(pid, expected),
+                                    None => win32::is_pid_alive(pid),
+                                };
+                                if !still_same {
                                     logger.log(&format!("'{name}' (PID {pid}) already exited while closing sibling process."));
                                     closed_pids.insert(pid);
                                 } else {
@@ -1695,6 +1758,7 @@ fn update_unclosed_hints(
         return;
     }
 
+    let _lock = win32::lock_state_mutex();
     let hints_path = runner_dir.join("runner_hints.json");
     let mut map = fs::read_to_string(&hints_path)
         .map(|raw| parse_hints_file(&raw))
