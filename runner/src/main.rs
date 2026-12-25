@@ -67,6 +67,7 @@ impl GameProcess {
 struct LaunchedCompanion {
     name: String,
     track_exe_name: String,
+    launch_key: String,
     explicit_process_name: bool,
     /// Retains the OS process handle while the game runs so Windows cannot recycle this PID.
     spawned_proc: Option<GameProcess>,
@@ -88,8 +89,21 @@ struct StateEntry {
     pid: u32,
     created: u64,
     exe: String,
+    launch_key: String,
     owners: Vec<OwnerRef>,
     closing_by: Option<OwnerRef>,
+}
+
+fn make_launch_key(path: &str, args: &str) -> String {
+    format!(
+        "{}|{}",
+        path.trim().replace('/', "\\").to_ascii_lowercase(),
+        args.trim().to_ascii_lowercase()
+    )
+}
+
+fn state_entry_matches_launch_key(entry: &StateEntry, launch_key: &str) -> bool {
+    entry.launch_key.is_empty() || entry.launch_key == launch_key
 }
 
 struct Logger {
@@ -679,7 +693,8 @@ fn launch_companions(
     let mut launched = Vec::new();
     let mut skipped_running = HashSet::new();
     let (my_pid, my_created) = current_runner_identity();
-    let mut deferred_wrapper_watches: Vec<(String, HashSet<u32>)> = Vec::new();
+    let mut deferred_wrapper_watches: Vec<(String, String, HashSet<u32>)> = Vec::new();
+    let mut claimed_this_run: HashSet<u32> = HashSet::new();
 
     for app in companions {
         if !app.enabled {
@@ -698,10 +713,14 @@ fn launch_companions(
         } else {
             file_exe_name.clone()
         };
+        let launch_key = make_launch_key(&app.path, &app.arguments);
 
+        // Exclude PIDs we already launched or reclaimed in this run so multiple companions sharing
+        // the same .exe with different arguments (e.g. two AutoHotkey scripts) don't collide.
         let mut preexisting: HashSet<u32> = if track_exe_name.to_ascii_lowercase().ends_with(".exe") {
             win32::find_processes_by_name(&track_exe_name)
                 .into_iter()
+                .filter(|p| !claimed_this_run.contains(p))
                 .collect()
         } else {
             HashSet::new()
@@ -710,6 +729,7 @@ fn launch_companions(
         if app.skip_if_running && !preexisting.is_empty() {
             // Re-check runner_state.json in a loop (up to 65s, covering max closeGraceSeconds=60s)
             // while another live runner is actively closing this companion:
+            // - Ignore PIDs recorded under a DIFFERENT launch_key (same exe, different args).
             // - If the closing runner died or gave up (cleared closingBy), reclaim immediately.
             // - If the companion process finishes exiting, break and launch a fresh instance.
             let mut reclaimed: Vec<(u32, u64)> = Vec::new();
@@ -724,6 +744,7 @@ fn launch_companions(
                 }
 
                 let mut active_closing_pids: Vec<u32> = Vec::new();
+                let mut different_key_pids: Vec<u32> = Vec::new();
                 {
                     let _lock = win32::lock_state_mutex();
                     let mut state_entries = load_and_prune_state(runner_dir);
@@ -735,6 +756,11 @@ fn launch_companions(
                                 .iter_mut()
                                 .find(|e| e.pid == pid && e.created == ct)
                             {
+                                if !state_entry_matches_launch_key(entry, &launch_key) {
+                                    // Belongs to a different companion (same exe, different arguments)
+                                    different_key_pids.push(pid);
+                                    continue;
+                                }
                                 if is_actively_closing(entry) {
                                     active_closing_pids.push(pid);
                                     continue;
@@ -757,6 +783,10 @@ fn launch_companions(
                     if state_changed {
                         save_state(runner_dir, &state_entries, logger);
                     }
+                }
+
+                for pid in different_key_pids {
+                    preexisting.remove(&pid);
                 }
 
                 if !reclaimed.is_empty() || active_closing_pids.is_empty() {
@@ -783,6 +813,9 @@ fn launch_companions(
             }
 
             if !reclaimed.is_empty() {
+                for &(p, _) in &reclaimed {
+                    claimed_this_run.insert(p);
+                }
                 if shared_with_active_runner {
                     logger.log(&format!(
                         "Shared active companion '{}' with another running game (pids={:?}, track='{}', close_on_exit={}, force_terminate={}).",
@@ -805,6 +838,7 @@ fn launch_companions(
                 launched.push(LaunchedCompanion {
                     name: app.name.clone(),
                     track_exe_name,
+                    launch_key,
                     explicit_process_name,
                     spawned_proc: None,
                     reclaimed_pids: reclaimed,
@@ -823,7 +857,7 @@ fn launch_companions(
                 skipped_running.insert(app.name.clone());
                 continue;
             }
-            // All closing PIDs exited -> fall through to launch fresh!
+            // All closing/other-key PIDs filtered out -> fall through to launch fresh!
         }
 
         let working_dir = if !app.working_directory.trim().is_empty()
@@ -881,6 +915,9 @@ fn launch_companions(
         match spawn_result {
             Ok(proc) => {
                 let pid = proc.pid();
+                if let Some(p) = pid {
+                    claimed_this_run.insert(p);
+                }
                 if let (Some(p), Some(ct)) = (pid, proc.creation_time()) {
                     let _lock = win32::lock_state_mutex();
                     let mut state_entries = load_and_prune_state(runner_dir);
@@ -889,13 +926,18 @@ fn launch_companions(
                         p,
                         ct,
                         &track_exe_name,
+                        &launch_key,
                         my_pid,
                         my_created,
                     );
                     save_state(runner_dir, &state_entries, logger);
                 }
                 if explicit_process_name && track_exe_name.to_ascii_lowercase().ends_with(".exe") {
-                    deferred_wrapper_watches.push((track_exe_name.clone(), preexisting.clone()));
+                    deferred_wrapper_watches.push((
+                        track_exe_name.clone(),
+                        launch_key.clone(),
+                        preexisting.clone(),
+                    ));
                 }
                 logger.log(&format!(
                     "Launched companion '{}' (pid={pid:?}, track='{}', close_on_exit={}, force_terminate={}).",
@@ -904,6 +946,7 @@ fn launch_companions(
                 launched.push(LaunchedCompanion {
                     name: app.name.clone(),
                     track_exe_name,
+                    launch_key,
                     explicit_process_name,
                     spawned_proc: Some(proc),
                     reclaimed_pids: Vec::new(),
@@ -929,8 +972,8 @@ fn launch_companions(
             let deadline = Instant::now() + Duration::from_secs(15);
             while !pending.is_empty() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(500));
-                let mut newly_found: Vec<(u32, u64, String)> = Vec::new();
-                pending.retain(|(exe, pre)| {
+                let mut newly_found: Vec<(u32, u64, String, String)> = Vec::new();
+                pending.retain(|(exe, key, pre)| {
                     let found: Vec<u32> = win32::find_processes_by_name(exe)
                         .into_iter()
                         .filter(|p| !pre.contains(p))
@@ -940,7 +983,7 @@ fn launch_companions(
                     } else {
                         for p in found {
                             if let Some(ct) = win32::get_process_creation_time(p) {
-                                newly_found.push((p, ct, exe.clone()));
+                                newly_found.push((p, ct, exe.clone(), key.clone()));
                             }
                         }
                         false
@@ -950,8 +993,8 @@ fn launch_companions(
                 if !newly_found.is_empty() {
                     let _lock = win32::lock_state_mutex();
                     let mut entries = load_and_prune_state(&dir_clone);
-                    for (p, ct, exe) in newly_found {
-                        record_state_entry(&mut entries, p, ct, &exe, my_pid, my_created);
+                    for (p, ct, exe, key) in newly_found {
+                        record_state_entry(&mut entries, p, ct, &exe, &key, my_pid, my_created);
                     }
                     save_state(&dir_clone, &entries, &log);
                 }
@@ -1303,7 +1346,7 @@ fn close_launched_companions(
     // Step 3: Check final status per target, force-terminate only if enabled, and collect hints.
     let mut unclosed_no_force_names: Vec<String> = Vec::new();
     let mut terminate_failed_names: Vec<String> = Vec::new();
-    let mut surviving_for_state: Vec<(u32, String)> = Vec::new();
+    let mut surviving_for_state: Vec<(u32, String, String)> = Vec::new();
     let mut closed_pids: HashSet<u32> = HashSet::new();
 
     for target in targets {
@@ -1327,7 +1370,7 @@ fn close_launched_companions(
                         item.name
                     ));
                     unclosed_no_force_names.push(item.name.clone());
-                    surviving_for_state.push((pid, item.track_exe_name.clone()));
+                    surviving_for_state.push((pid, item.track_exe_name.clone(), item.launch_key.clone()));
                 } else if let Some(proc) = item.spawned_proc.as_mut() {
                     match proc.terminate() {
                         Ok(()) => {
@@ -1343,7 +1386,7 @@ fn close_launched_companions(
                                 item.name
                             ));
                             terminate_failed_names.push(item.name.clone());
-                            surviving_for_state.push((pid, item.track_exe_name.clone()));
+                            surviving_for_state.push((pid, item.track_exe_name.clone(), item.launch_key.clone()));
                         }
                     }
                 }
@@ -1355,6 +1398,7 @@ fn close_launched_companions(
             } => {
                 let name = launched[companion_idx].name.clone();
                 let track_exe = launched[companion_idx].track_exe_name.clone();
+                let launch_key = launched[companion_idx].launch_key.clone();
                 let mut remaining: Vec<(u32, u64)> = Vec::new();
                 for (pid, ct) in pids {
                     if is_pid_same_instance(pid, ct) {
@@ -1373,7 +1417,7 @@ fn close_launched_companions(
                     ));
                     unclosed_no_force_names.push(name);
                     for (pid, _) in remaining {
-                        surviving_for_state.push((pid, track_exe.clone()));
+                        surviving_for_state.push((pid, track_exe.clone(), launch_key.clone()));
                     }
                 } else {
                     let mut any_failed = false;
@@ -1398,7 +1442,7 @@ fn close_launched_companions(
                                         "Failed to terminate reclaimed '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
                                     ));
                                     any_failed = true;
-                                    surviving_for_state.push((pid, track_exe.clone()));
+                                    surviving_for_state.push((pid, track_exe.clone(), launch_key.clone()));
                                 }
                             }
                         }
@@ -1415,6 +1459,7 @@ fn close_launched_companions(
             } => {
                 let name = launched[companion_idx].name.clone();
                 let track_exe = launched[companion_idx].track_exe_name.clone();
+                let launch_key = launched[companion_idx].launch_key.clone();
                 let mut remaining: Vec<(u32, Option<u64>)> = Vec::new();
                 for (pid, ct) in pids {
                     let alive = match ct {
@@ -1437,7 +1482,7 @@ fn close_launched_companions(
                     ));
                     unclosed_no_force_names.push(name);
                     for (pid, _) in remaining {
-                        surviving_for_state.push((pid, track_exe.clone()));
+                        surviving_for_state.push((pid, track_exe.clone(), launch_key.clone()));
                     }
                 } else {
                     let mut any_failed = false;
@@ -1467,7 +1512,7 @@ fn close_launched_companions(
                                         "Failed to terminate '{name}' (PID {pid}, win32_err={err}; err=5 means elevated/access denied)."
                                     ));
                                     any_failed = true;
-                                    surviving_for_state.push((pid, track_exe.clone()));
+                                    surviving_for_state.push((pid, track_exe.clone(), launch_key.clone()));
                                 }
                             }
                         }
@@ -1497,9 +1542,9 @@ fn close_launched_companions(
                 e.closing_by = None;
             }
         }
-        for (pid, exe) in surviving_for_state {
+        for (pid, exe, launch_key) in surviving_for_state {
             if let Some(ct) = win32::get_process_creation_time(pid) {
-                record_state_entry(&mut state_entries, pid, ct, &exe, 0, 0);
+                record_state_entry(&mut state_entries, pid, ct, &exe, &launch_key, 0, 0);
             }
         }
         save_state(runner_dir, &state_entries, logger);
@@ -1573,6 +1618,11 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                 .and_then(json::JsonValue::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let launch_key = obj
+                .get("launchKey")
+                .and_then(json::JsonValue::as_str)
+                .unwrap_or_default()
+                .to_string();
 
             let mut owners = Vec::new();
             if let Some(o_arr) = obj.get("owners").and_then(json::JsonValue::as_array) {
@@ -1629,6 +1679,7 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                     pid,
                     created,
                     exe,
+                    launch_key,
                     owners,
                     closing_by,
                 });
@@ -1642,10 +1693,11 @@ fn serialize_state_json(entries: &[StateEntry]) -> String {
     let mut out = String::from("[\n");
     for (i, e) in entries.iter().enumerate() {
         out.push_str(&format!(
-            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"closingBy\": ",
+            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"launchKey\": {}, \"closingBy\": ",
             e.pid,
             e.created,
-            escape_json_str(&e.exe)
+            escape_json_str(&e.exe),
+            escape_json_str(&e.launch_key)
         ));
         if let Some(ref c) = e.closing_by {
             out.push_str(&format!("{{\"pid\": {}, \"created\": \"{}\"}}", c.pid, c.created));
@@ -1674,6 +1726,7 @@ fn record_state_entry(
     pid: u32,
     created: u64,
     exe: &str,
+    launch_key: &str,
     owner_pid: u32,
     owner_created: u64,
 ) {
@@ -1681,6 +1734,9 @@ fn record_state_entry(
         .iter_mut()
         .find(|e| e.pid == pid && e.created == created)
     {
+        if existing.launch_key.is_empty() && !launch_key.is_empty() {
+            existing.launch_key = launch_key.to_string();
+        }
         add_owner(&mut existing.owners, owner_pid, owner_created);
         existing.closing_by = None;
     } else {
@@ -1690,6 +1746,7 @@ fn record_state_entry(
             pid,
             created,
             exe: exe.to_string(),
+            launch_key: launch_key.to_string(),
             owners,
             closing_by: None,
         });
@@ -1962,6 +2019,7 @@ mod tests {
             pid: 4242,
             created: 134_112_345_678_901_234,
             exe: "Theoros.exe".to_string(),
+            launch_key: make_launch_key(r"C:\Tools\AutoHotkey.exe", "script1.ahk"),
             closing_by: Some(OwnerRef {
                 pid: 9001,
                 created: 134_112_345_678_000_001,
@@ -1992,6 +2050,16 @@ mod tests {
                 created: 134_112_345_678_000_099
             }]
         );
+        assert_eq!(parsed_legacy[0].launch_key, "");
+        assert!(state_entry_matches_launch_key(&parsed_legacy[0], "any|key"));
+        assert!(state_entry_matches_launch_key(
+            &parsed[0],
+            &make_launch_key(r"C:\Tools\AutoHotkey.exe", "script1.ahk")
+        ));
+        assert!(!state_entry_matches_launch_key(
+            &parsed[0],
+            &make_launch_key(r"C:\Tools\AutoHotkey.exe", "script2.ahk")
+        ));
     }
 
     #[test]
