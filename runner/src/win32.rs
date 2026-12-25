@@ -30,6 +30,7 @@ const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 const INFINITE: DWORD = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+const WAIT_ABANDONED: DWORD = 0x0000_0080;
 const WM_CLOSE: UINT = 0x0010;
 const MB_OK: UINT = 0x0000_0000;
 const MB_ICONINFORMATION: UINT = 0x0000_0040;
@@ -141,6 +142,18 @@ extern "system" {
         lpKernelTime: *mut FILETIME,
         lpUserTime: *mut FILETIME,
     ) -> BOOL;
+    fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: DWORD,
+        lpExeName: *mut u16,
+        lpdwSize: *mut DWORD,
+    ) -> BOOL;
+    fn CreateMutexW(
+        lpMutexAttributes: *mut core::ffi::c_void,
+        bInitialOwner: BOOL,
+        lpName: *const u16,
+    ) -> HANDLE;
+    fn ReleaseMutex(hMutex: HANDLE) -> BOOL;
     fn GetLastError() -> DWORD;
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     fn CloseHandle(hObject: HANDLE) -> BOOL;
@@ -318,6 +331,63 @@ pub fn get_process_creation_time(pid: u32) -> Option<u64> {
         let result = get_handle_creation_time(h);
         CloseHandle(h);
         result
+    }
+}
+
+/// Returns the full executable image path for `pid` via `QueryFullProcessImageNameW`.
+pub fn get_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len: DWORD = buf.len() as DWORD;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok != 0 && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+/// RAII guard for a Windows named mutex to serialize concurrent `runner_state.json` updates.
+pub struct NamedMutexGuard {
+    handle: HANDLE,
+    acquired: bool,
+}
+
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.acquired && !self.handle.is_null() {
+                ReleaseMutex(self.handle);
+            }
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+pub fn lock_state_mutex() -> Option<NamedMutexGuard> {
+    let w_name = to_wide_null("Local\\GameLaunchWithOther_StateMutex");
+    unsafe {
+        let h = CreateMutexW(null_mut(), 0, w_name.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let wait_res = WaitForSingleObject(h, 5000);
+        let acquired = wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED;
+        Some(NamedMutexGuard {
+            handle: h,
+            acquired,
+        })
     }
 }
 

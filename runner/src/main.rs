@@ -239,10 +239,60 @@ fn run_direct_game(
     );
 }
 
+fn extract_game_folder_hint(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    // If under Steam's `steamapps\common\<GameFolder>\...`, use `<GameFolder>` directly.
+    if let Some(idx) = normalized.find("\\steamapps\\common\\") {
+        let rest = &normalized[idx + "\\steamapps\\common\\".len()..];
+        if let Some(folder) = rest.split('\\').next() {
+            if !folder.is_empty() && !folder.ends_with(".exe") {
+                return Some(folder.to_string());
+            }
+        }
+    }
+
+    // Otherwise walk parent directories skipping generic launcher/binary folder names.
+    let generic = [
+        "tools", "bin", "bin64", "bin32", "launcher", "win64", "win32", "x64", "x86", "public",
+        "downloaded", "game", "client",
+    ];
+    let parts: Vec<&str> = normalized.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    for &seg in parts[1..parts.len() - 1].iter().rev() {
+        if !generic.contains(&seg) {
+            return Some(seg.to_string());
+        }
+    }
+    None
+}
+
+fn launcher_paths_match(expected_path: &str, actual_path: &str) -> bool {
+    let exp = expected_path.trim().replace('/', "\\").to_ascii_lowercase();
+    let act = actual_path.trim().replace('/', "\\").to_ascii_lowercase();
+    if exp.is_empty() || act.is_empty() {
+        return true;
+    }
+    if exp == act {
+        return true;
+    }
+    // Support self-updating launchers that copy into AppData/Local/<GameFolder>/... (e.g., Warframe)
+    // while rejecting unrelated games that happen to share a generic name like `Launcher.exe`.
+    if let Some(folder) = extract_game_folder_hint(&exp) {
+        let needle = format!("\\{folder}\\");
+        if act.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_launcher_still_alive(
     launcher_proc: &mut GameProcess,
     child_exited: &mut bool,
     launcher_exe_name: &str,
+    expected_launcher_path: &str,
     preexisting_launcher_pids: &HashSet<u32>,
     logger: &Logger,
 ) -> bool {
@@ -255,7 +305,11 @@ fn is_launcher_still_alive(
         && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
         && win32::find_processes_by_name(launcher_exe_name)
             .into_iter()
-            .any(|pid| !preexisting_launcher_pids.contains(&pid));
+            .filter(|pid| !preexisting_launcher_pids.contains(pid))
+            .any(|pid| match win32::get_process_image_path(pid) {
+                Some(actual) => launcher_paths_match(expected_launcher_path, &actual),
+                None => true, // Fallback when elevated launcher denies query access
+            });
 
     !*child_exited || same_name_alive
 }
@@ -286,6 +340,7 @@ fn run_with_own_launcher(
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string();
+    let expected_launcher_path = game_exe.to_string_lossy().to_string();
 
     let preexisting_launcher_pids: HashSet<u32> = if !launcher_exe_name.is_empty()
         && launcher_exe_name.to_ascii_lowercase().ends_with(".exe")
@@ -342,6 +397,7 @@ fn run_with_own_launcher(
                 &mut launcher_proc,
                 &mut child_exited,
                 &launcher_exe_name,
+                &expected_launcher_path,
                 &preexisting_launcher_pids,
                 logger,
             );
@@ -404,6 +460,7 @@ fn run_with_own_launcher(
                 &mut launcher_proc,
                 &mut child_exited,
                 &launcher_exe_name,
+                &expected_launcher_path,
                 &preexisting_launcher_pids,
                 logger,
             )
@@ -478,8 +535,10 @@ fn launch_companions(
     let mut launched = Vec::new();
     let mut skipped_running = HashSet::new();
     let (my_pid, my_created) = current_runner_identity();
+    let _state_lock = win32::lock_state_mutex();
     let mut state_entries = load_and_prune_state(runner_dir);
     let mut state_changed = false;
+    let mut deferred_wrapper_watches: Vec<(String, HashSet<u32>)> = Vec::new();
 
     for app in companions {
         if !app.enabled {
@@ -638,6 +697,9 @@ fn launch_companions(
                     );
                     state_changed = true;
                 }
+                if explicit_process_name && track_exe_name.to_ascii_lowercase().ends_with(".exe") {
+                    deferred_wrapper_watches.push((track_exe_name.clone(), preexisting.clone()));
+                }
                 logger.log(&format!(
                     "Launched companion '{}' (pid={pid:?}, track='{}', close_on_exit={}, force_terminate={}).",
                     app.name, track_exe_name, app.close_on_exit, app.force_terminate
@@ -661,6 +723,48 @@ fn launch_companions(
 
     if state_changed {
         save_state(runner_dir, &state_entries, logger);
+    }
+    drop(_state_lock);
+
+    // For stub/wrapper companions (e.g. Discord `Update.exe --processStart Discord.exe`),
+    // watch briefly in the background (0ms launch delay) and record the real spawned process PIDs
+    // into `runner_state.json` so concurrent games and future runs recognize them cleanly.
+    if !deferred_wrapper_watches.is_empty() {
+        let dir_clone = runner_dir.to_path_buf();
+        thread::spawn(move || {
+            let log = Logger::new(&dir_clone);
+            let mut pending = deferred_wrapper_watches;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !pending.is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(500));
+                let mut newly_found: Vec<(u32, u64, String)> = Vec::new();
+                pending.retain(|(exe, pre)| {
+                    let found: Vec<u32> = win32::find_processes_by_name(exe)
+                        .into_iter()
+                        .filter(|p| !pre.contains(p))
+                        .collect();
+                    if found.is_empty() {
+                        true
+                    } else {
+                        for p in found {
+                            if let Some(ct) = win32::get_process_creation_time(p) {
+                                newly_found.push((p, ct, exe.clone()));
+                            }
+                        }
+                        false
+                    }
+                });
+
+                if !newly_found.is_empty() {
+                    let _lock = win32::lock_state_mutex();
+                    let mut entries = load_and_prune_state(&dir_clone);
+                    for (p, ct, exe) in newly_found {
+                        record_state_entry(&mut entries, p, ct, &exe, my_pid, my_created);
+                    }
+                    save_state(&dir_clone, &entries, &log);
+                }
+            }
+        });
     }
 
     (launched, skipped_running)
@@ -700,14 +804,18 @@ fn close_launched_companions(
     logger: &Logger,
 ) {
     let (my_pid, my_created) = current_runner_identity();
-    let mut pre_close_state = load_and_prune_state(runner_dir);
-    for entry in &mut pre_close_state {
-        entry
-            .owners
-            .retain(|o| !(o.pid == my_pid && o.created == my_created));
-        prune_dead_owners(&mut entry.owners);
-    }
-    save_state(runner_dir, &pre_close_state, logger);
+    let pre_close_state = {
+        let _lock = win32::lock_state_mutex();
+        let mut s = load_and_prune_state(runner_dir);
+        for entry in &mut s {
+            entry
+                .owners
+                .retain(|o| !(o.pid == my_pid && o.created == my_created));
+            prune_dead_owners(&mut entry.owners);
+        }
+        save_state(runner_dir, &s, logger);
+        s
+    };
 
     let still_owned_by_other = |pid: u32, ct: Option<u64>| -> bool {
         pre_close_state.iter().any(|e| {
@@ -799,8 +907,15 @@ fn close_launched_companions(
         let mut matched_pids = Vec::new();
         if handle_alive {
             if let Some(pid) = root_pid {
-                matched_pids.push(pid);
-                all_wm_close_pids.insert(pid);
+                if still_owned_by_other(pid, root_created) {
+                    logger.log(&format!(
+                        "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
+                        item.name
+                    ));
+                } else {
+                    matched_pids.push(pid);
+                    all_wm_close_pids.insert(pid);
+                }
             }
         }
         if item.track_exe_name.to_ascii_lowercase().ends_with(".exe") {
@@ -809,17 +924,33 @@ fn close_launched_companions(
                 let desc = win32::find_descendants_by_name(rpid, &item.track_exe_name);
                 for pid in desc {
                     if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
-                        matched_pids.push(pid);
-                        all_wm_close_pids.insert(pid);
                         found_descendants = true;
+                        let ct = win32::get_process_creation_time(pid);
+                        if still_owned_by_other(pid, ct) {
+                            logger.log(&format!(
+                                "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
+                                item.name
+                            ));
+                        } else {
+                            matched_pids.push(pid);
+                            all_wm_close_pids.insert(pid);
+                        }
                     }
                 }
             }
             if !found_descendants {
                 for pid in win32::find_processes_by_name(&item.track_exe_name) {
                     if !item.preexisting_pids.contains(&pid) && !matched_pids.contains(&pid) {
-                        matched_pids.push(pid);
-                        all_wm_close_pids.insert(pid);
+                        let ct = win32::get_process_creation_time(pid);
+                        if still_owned_by_other(pid, ct) {
+                            logger.log(&format!(
+                                "Keeping shared companion '{}' (PID {pid}) alive: still used by another active game.",
+                                item.name
+                            ));
+                        } else {
+                            matched_pids.push(pid);
+                            all_wm_close_pids.insert(pid);
+                        }
                     }
                 }
             }
@@ -1030,19 +1161,22 @@ fn close_launched_companions(
 
     // Record any surviving wrapped/tray PIDs into runner_state.json and prune closed/exited entries.
     // Remove this runner from `owners` while preserving any other active runners' ownership.
-    let mut state_entries = load_and_prune_state(runner_dir);
-    state_entries.retain(|e| !closed_pids.contains(&e.pid));
-    for e in &mut state_entries {
-        e.owners
-            .retain(|o| !(o.pid == my_pid && o.created == my_created));
-        prune_dead_owners(&mut e.owners);
-    }
-    for (pid, exe) in surviving_for_state {
-        if let Some(ct) = win32::get_process_creation_time(pid) {
-            record_state_entry(&mut state_entries, pid, ct, &exe, 0, 0);
+    {
+        let _lock = win32::lock_state_mutex();
+        let mut state_entries = load_and_prune_state(runner_dir);
+        state_entries.retain(|e| !closed_pids.contains(&e.pid));
+        for e in &mut state_entries {
+            e.owners
+                .retain(|o| !(o.pid == my_pid && o.created == my_created));
+            prune_dead_owners(&mut e.owners);
         }
+        for (pid, exe) in surviving_for_state {
+            if let Some(ct) = win32::get_process_creation_time(pid) {
+                record_state_entry(&mut state_entries, pid, ct, &exe, 0, 0);
+            }
+        }
+        save_state(runner_dir, &state_entries, logger);
     }
-    save_state(runner_dir, &state_entries, logger);
 
     update_unclosed_hints(
         runner_dir,
@@ -1478,6 +1612,17 @@ mod tests {
                 created: 134_112_345_678_000_099
             }]
         );
+    }
+
+    #[test]
+    fn matches_launcher_paths_without_confusing_other_games() {
+        let steam_wf = r"E:\SteamLibrary\steamapps\common\Warframe\Tools\Launcher.exe";
+        let local_wf = r"C:\Users\limes\AppData\Local\Warframe\Downloaded\Public\Tools\Launcher.exe";
+        let other_game = r"D:\Games\Genshin\Launcher.exe";
+
+        assert!(launcher_paths_match(steam_wf, steam_wf));
+        assert!(launcher_paths_match(steam_wf, local_wf));
+        assert!(!launcher_paths_match(steam_wf, other_game));
     }
 
     #[test]

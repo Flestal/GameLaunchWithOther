@@ -326,6 +326,10 @@ public partial class MainWindow : Window
         "%command%",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex RunnerPrefixRegex = new(
+        @"(?:""[^""]*runner\.exe""|[^\s""]*runner\.exe)\s+(?:""[^""]*""|\S+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private void UpdateLaunchOptionOutput()
     {
         var runnerPath = Path.Combine(_baseDir, "runner.exe");
@@ -335,13 +339,19 @@ public partial class MainWindow : Window
 
         var rawExisting = ExistingOptionsTextBox.Text.Trim();
         var match = CommandTokenRegex.Match(rawExisting);
-        CommandDuplicateWarningTextBlock.Visibility = match.Success ? Visibility.Visible : Visibility.Collapsed;
+        var runnerStripped = false;
 
         string cmd;
         if (match.Success)
         {
-            // Keep tokens before %command% (e.g. another wrapper) before %command%, and tokens after it after %command%
-            var before = rawExisting[..match.Index].Trim();
+            var beforeRaw = rawExisting[..match.Index].Trim();
+            var before = beforeRaw;
+            if (RunnerPrefixRegex.IsMatch(beforeRaw))
+            {
+                before = Regex.Replace(RunnerPrefixRegex.Replace(beforeRaw, " "), @"\s+", " ").Trim();
+                runnerStripped = true;
+            }
+
             var afterRaw = rawExisting[(match.Index + match.Length)..];
             var after = Regex.Replace(CommandTokenRegex.Replace(afterRaw, " "), @"\s+", " ").Trim();
 
@@ -351,12 +361,34 @@ public partial class MainWindow : Window
             cmd += " %command%";
             if (!string.IsNullOrWhiteSpace(after))
                 cmd += $" {after}";
+
+            CommandDuplicateWarningTextBlock.Text = runnerStripped
+                ? "기존 실행 옵션에 포함된 runner.exe 호출과 %command% 중복을 자동으로 정리했습니다."
+                : "기존 실행 옵션의 %command%를 기준으로 앞·뒤 옵션을 제자리에 합쳤습니다.";
+            CommandDuplicateWarningTextBlock.Visibility = Visibility.Visible;
         }
         else
         {
+            var cleaned = rawExisting;
+            if (RunnerPrefixRegex.IsMatch(cleaned))
+            {
+                cleaned = Regex.Replace(RunnerPrefixRegex.Replace(cleaned, " "), @"\s+", " ").Trim();
+                runnerStripped = true;
+            }
+
             cmd = $"\"{runnerPath}\" \"{sanitizedId}\" %command%";
-            if (!string.IsNullOrWhiteSpace(rawExisting))
-                cmd += $" {rawExisting}";
+            if (!string.IsNullOrWhiteSpace(cleaned))
+                cmd += $" {cleaned}";
+
+            if (runnerStripped)
+            {
+                CommandDuplicateWarningTextBlock.Text = "기존 실행 옵션에 포함된 runner.exe 호출을 자동으로 제거했습니다.";
+                CommandDuplicateWarningTextBlock.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                CommandDuplicateWarningTextBlock.Visibility = Visibility.Collapsed;
+            }
         }
 
         LaunchOptionOutputTextBox.Text = cmd;
@@ -370,6 +402,7 @@ public partial class MainWindow : Window
     private void AddFilesAsCompanions(IEnumerable<string> paths)
     {
         int added = 0;
+        bool hasNonDirectExe = false;
         foreach (var rawPath in paths)
         {
             if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath))
@@ -381,12 +414,20 @@ public partial class MainWindow : Window
                     c.Arguments.Trim().Equals(app.Arguments.Trim(), StringComparison.OrdinalIgnoreCase)))
                 continue;
 
+            var ext = Path.GetExtension(app.Path);
+            if (!ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                hasNonDirectExe = true;
+
             _companions.Add(app);
             added++;
         }
 
         if (added > 0)
-            SetStatus($"보조 프로그램 {added}개를 추가했습니다.");
+        {
+            SetStatus(hasNonDirectExe
+                ? $"보조 프로그램 {added}개 추가됨 (참고: .bat/.cmd 또는 대상 경로를 못 읽은 바로가기/스토어 앱은 자동 종료가 안 될 수 있습니다.)"
+                : $"보조 프로그램 {added}개를 추가했습니다.");
+        }
     }
 
     private bool SaveCurrentProfile()
