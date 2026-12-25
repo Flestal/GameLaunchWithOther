@@ -31,6 +31,7 @@ const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 const INFINITE: DWORD = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: DWORD = 0x0000_0000;
 const WAIT_ABANDONED: DWORD = 0x0000_0080;
+const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 const WM_CLOSE: UINT = 0x0010;
 const MB_OK: UINT = 0x0000_0000;
 const MB_ICONINFORMATION: UINT = 0x0000_0040;
@@ -332,6 +333,57 @@ pub fn get_process_creation_time(pid: u32) -> Option<u64> {
         CloseHandle(h);
         result
     }
+}
+
+/// Returns `true` ONLY if `pid` is still actively running (not an exited zombie handle)
+/// AND its 64-bit FILETIME creation timestamp matches `expected_created`.
+pub fn is_pid_running_with_creation_time(pid: u32, expected_created: u64) -> bool {
+    if pid == 0 || expected_created == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            let ct = if alive {
+                get_handle_creation_time(h)
+            } else {
+                None
+            };
+            CloseHandle(h);
+            return alive && ct == Some(expected_created);
+        }
+    }
+    // Fallback when SYNCHRONIZE is denied (e.g., elevated process)
+    get_process_creation_time(pid) == Some(expected_created) && is_pid_alive(pid)
+}
+
+/// Returns `true` if any currently running `.exe` (other than `exclude_pid` / `exclude_exe_lower` / self)
+/// has an image path containing `folder_needle_lower` (e.g. `\warframe\`).
+pub fn has_other_exe_in_folder(
+    folder_needle_lower: &str,
+    exclude_pid: Option<u32>,
+    exclude_exe_lower: &str,
+) -> bool {
+    if folder_needle_lower.is_empty() {
+        return false;
+    }
+    let self_pid = std::process::id();
+    for entry in snapshot_processes() {
+        if entry.pid == self_pid || Some(entry.pid) == exclude_pid {
+            continue;
+        }
+        if !entry.exe_lower.ends_with(".exe") || entry.exe_lower == exclude_exe_lower {
+            continue;
+        }
+        if let Some(img) = get_process_image_path(entry.pid) {
+            let norm = img.replace('/', "\\").to_ascii_lowercase();
+            if norm.contains(folder_needle_lower) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns the full executable image path for `pid` via `QueryFullProcessImageNameW`.
@@ -741,16 +793,25 @@ pub fn wait_for_pid_kernel(pid: u32) -> bool {
     }
 }
 
-/// Waits until all processes with `exe_name` exit.
+/// Waits until all processes with `exe_name` matching `predicate` exit.
 /// Uses kernel `WaitForSingleObject` whenever possible (0% CPU), falling back to lightweight polling
 /// if anti-cheat denies `OpenProcess(SYNCHRONIZE)`.
-pub fn wait_for_process_name_exit(exe_name: &str) {
+pub fn wait_for_process_name_exit_matching<F>(exe_name: &str, predicate: F)
+where
+    F: Fn(u32) -> bool,
+{
     loop {
-        let pids = find_processes_by_name(exe_name);
+        let pids: Vec<u32> = find_processes_by_name(exe_name)
+            .into_iter()
+            .filter(|&pid| predicate(pid))
+            .collect();
         if pids.is_empty() {
             // Double-check in case the game briefly restarted itself (e.g., splash/handoff)
             thread::sleep(Duration::from_millis(2500));
-            if find_processes_by_name(exe_name).is_empty() {
+            let still_any = find_processes_by_name(exe_name)
+                .into_iter()
+                .any(|pid| predicate(pid));
+            if !still_any {
                 return;
             }
             continue;

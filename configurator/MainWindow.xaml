@@ -307,7 +307,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="지난 실행에서 게임 프로세스가 10초 안에 종료되었습니다. 자체 런처나 래퍼를 거치는 게임이라면 아래 '자체 런처를 사용하는 게임'을 체크하고 본게임 프로세스명을 지정해 보세요."
+                                    <TextBlock Text="지난 실행에서 게임 프로세스가 곧바로 종료되었거나 같은 폴더의 다른 실행 파일이 감지되었습니다. 자체 런처나 래퍼를 거치는 게임이라면 아래 '자체 런처를 사용하는 게임'을 체크하고 본게임 프로세스명을 지정해 보세요."
                                                Foreground="{StaticResource WarnText}"
                                                FontSize="12"
                                                TextWrapping="Wrap"

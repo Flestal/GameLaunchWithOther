@@ -214,8 +214,16 @@ fn run_direct_game(
         game_exe.to_string_lossy()
     ));
 
+    let game_exe_str = game_exe.to_string_lossy().to_string();
+    let game_exe_lower = Path::new(game_exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
     let mut quick_exit = false;
     if let Some(mut proc) = spawn_game_process(game_exe, game_args, logger) {
+        let game_pid = proc.pid();
         let started_at = Instant::now();
         proc.wait();
         let elapsed = started_at.elapsed();
@@ -226,6 +234,17 @@ fn run_direct_game(
         if elapsed < Duration::from_secs(10) {
             quick_exit = true;
             logger.log("Direct game exited within 10s; recording quickExit hint (may use a launcher/wrapper).");
+        } else if let Some(folder) = extract_game_folder_hint(&game_exe_str) {
+            // Even if the initial process ran >10s (e.g., a launcher downloading an update),
+            // check briefly if another .exe under the same game folder is now running.
+            thread::sleep(Duration::from_millis(400));
+            let needle = format!("\\{folder}\\");
+            if win32::has_other_exe_in_folder(&needle, game_pid, &game_exe_lower) {
+                quick_exit = true;
+                logger.log(&format!(
+                    "Another .exe under game folder '{folder}' is running after direct game exited; recording quickExit hint."
+                ));
+            }
         }
     }
 
@@ -314,6 +333,21 @@ fn is_launcher_still_alive(
     !*child_exited || same_name_alive
 }
 
+fn target_pid_matches_game(pid: u32, expected_launcher_path: &str) -> bool {
+    match win32::get_process_image_path(pid) {
+        Some(actual) => launcher_paths_match(expected_launcher_path, &actual),
+        // Fallback when anti-cheat blocks QueryFullProcessImageNameW
+        None => true,
+    }
+}
+
+fn find_matching_target_pids(target_exe: &str, expected_launcher_path: &str) -> Vec<u32> {
+    win32::find_processes_by_name(target_exe)
+        .into_iter()
+        .filter(|&pid| target_pid_matches_game(pid, expected_launcher_path))
+        .collect()
+}
+
 fn run_with_own_launcher(
     runner_dir: &Path,
     profile: &GameProfile,
@@ -387,7 +421,7 @@ fn run_with_own_launcher(
         let mut target_detected = false;
 
         loop {
-            if !win32::find_processes_by_name(target_exe).is_empty() {
+            if !find_matching_target_pids(target_exe, &expected_launcher_path).is_empty() {
                 target_detected = true;
                 logger.log(&format!("Detected target game process '{target_exe}'."));
                 break;
@@ -449,7 +483,9 @@ fn run_with_own_launcher(
             companions_launched = true;
         }
 
-        win32::wait_for_process_name_exit(target_exe);
+        win32::wait_for_process_name_exit_matching(target_exe, |pid| {
+            target_pid_matches_game(pid, &expected_launcher_path)
+        });
         logger.log(&format!("Target game '{target_exe}' exited."));
 
         // Some launchers (e.g., Warframe) invoke the game executable briefly during updates or
@@ -535,9 +571,6 @@ fn launch_companions(
     let mut launched = Vec::new();
     let mut skipped_running = HashSet::new();
     let (my_pid, my_created) = current_runner_identity();
-    let _state_lock = win32::lock_state_mutex();
-    let mut state_entries = load_and_prune_state(runner_dir);
-    let mut state_changed = false;
     let mut deferred_wrapper_watches: Vec<(String, HashSet<u32>)> = Vec::new();
 
     for app in companions {
@@ -567,26 +600,33 @@ fn launch_companions(
         };
 
         if app.skip_if_running && !preexisting.is_empty() {
-            // Check if any already-running PID matches an instance previously launched by runner.exe.
-            // Register this runner in `entry.owners` so even when two games share a companion,
-            // only the LAST exiting runner closes it!
+            // Hold the state mutex ONLY for the brief read-modify-write of runner_state.json.
             let mut reclaimed: Vec<(u32, u64)> = Vec::new();
             let mut shared_with_active_runner = false;
+            {
+                let _lock = win32::lock_state_mutex();
+                let mut state_entries = load_and_prune_state(runner_dir);
+                let mut state_changed = false;
 
-            for &pid in &preexisting {
-                if let Some(ct) = win32::get_process_creation_time(pid) {
-                    if let Some(entry) = state_entries
-                        .iter_mut()
-                        .find(|e| e.pid == pid && e.created == ct)
-                    {
-                        prune_dead_owners(&mut entry.owners);
-                        if has_other_live_owner(entry, my_pid, my_created) {
-                            shared_with_active_runner = true;
+                for &pid in &preexisting {
+                    if let Some(ct) = win32::get_process_creation_time(pid) {
+                        if let Some(entry) = state_entries
+                            .iter_mut()
+                            .find(|e| e.pid == pid && e.created == ct)
+                        {
+                            prune_dead_owners(&mut entry.owners);
+                            if has_other_live_owner(entry, my_pid, my_created) {
+                                shared_with_active_runner = true;
+                            }
+                            add_owner(&mut entry.owners, my_pid, my_created);
+                            state_changed = true;
+                            reclaimed.push((pid, ct));
                         }
-                        add_owner(&mut entry.owners, my_pid, my_created);
-                        state_changed = true;
-                        reclaimed.push((pid, ct));
                     }
+                }
+
+                if state_changed {
+                    save_state(runner_dir, &state_entries, logger);
                 }
             }
 
@@ -687,6 +727,8 @@ fn launch_companions(
             Ok(proc) => {
                 let pid = proc.pid();
                 if let (Some(p), Some(ct)) = (pid, proc.creation_time()) {
+                    let _lock = win32::lock_state_mutex();
+                    let mut state_entries = load_and_prune_state(runner_dir);
                     record_state_entry(
                         &mut state_entries,
                         p,
@@ -695,7 +737,7 @@ fn launch_companions(
                         my_pid,
                         my_created,
                     );
-                    state_changed = true;
+                    save_state(runner_dir, &state_entries, logger);
                 }
                 if explicit_process_name && track_exe_name.to_ascii_lowercase().ends_with(".exe") {
                     deferred_wrapper_watches.push((track_exe_name.clone(), preexisting.clone()));
@@ -720,11 +762,6 @@ fn launch_companions(
             }
         }
     }
-
-    if state_changed {
-        save_state(runner_dir, &state_entries, logger);
-    }
-    drop(_state_lock);
 
     // For stub/wrapper companions (e.g. Discord `Update.exe --processStart Discord.exe`),
     // watch briefly in the background (0ms launch delay) and record the real spawned process PIDs
@@ -792,7 +829,7 @@ enum CloseTarget {
 }
 
 fn is_pid_same_instance(pid: u32, expected_created: u64) -> bool {
-    win32::get_process_creation_time(pid) == Some(expected_created)
+    win32::is_pid_running_with_creation_time(pid, expected_created)
 }
 
 fn close_launched_companions(
@@ -1340,7 +1377,7 @@ fn load_and_prune_state(runner_dir: &Path) -> Vec<StateEntry> {
     };
     parse_state_json(&raw)
         .into_iter()
-        .filter(|e| win32::get_process_creation_time(e.pid) == Some(e.created))
+        .filter(|e| is_pid_same_instance(e.pid, e.created))
         .collect()
 }
 
