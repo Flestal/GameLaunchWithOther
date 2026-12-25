@@ -89,7 +89,7 @@ struct StateEntry {
     created: u64,
     exe: String,
     owners: Vec<OwnerRef>,
-    closing: bool,
+    closing_by: Option<OwnerRef>,
 }
 
 struct Logger {
@@ -708,76 +708,81 @@ fn launch_companions(
         };
 
         if app.skip_if_running && !preexisting.is_empty() {
-            // Hold the state mutex ONLY for the brief read-modify-write of runner_state.json.
+            // Re-check runner_state.json in a loop (up to 65s, covering max closeGraceSeconds=60s)
+            // while another live runner is actively closing this companion:
+            // - If the closing runner died or gave up (cleared closingBy), reclaim immediately.
+            // - If the companion process finishes exiting, break and launch a fresh instance.
             let mut reclaimed: Vec<(u32, u64)> = Vec::new();
-            let mut closing_wait_pids: Vec<(u32, u64)> = Vec::new();
             let mut shared_with_active_runner = false;
-            {
-                let _lock = win32::lock_state_mutex();
-                let mut state_entries = load_and_prune_state(runner_dir);
-                let mut state_changed = false;
+            let mut logged_closing_wait = false;
+            let wait_deadline = Instant::now() + Duration::from_secs(65);
 
-                for &pid in &preexisting {
-                    if let Some(ct) = win32::get_process_creation_time(pid) {
-                        if let Some(entry) = state_entries
-                            .iter_mut()
-                            .find(|e| e.pid == pid && e.created == ct)
-                        {
-                            if entry.closing {
-                                // Another runner is actively closing this companion right now; wait for it to finish
-                                // instead of skipping and watching it vanish a second later.
-                                closing_wait_pids.push((pid, ct));
-                                continue;
+            loop {
+                preexisting.retain(|&p| win32::is_pid_alive(p));
+                if preexisting.is_empty() {
+                    break;
+                }
+
+                let mut active_closing_pids: Vec<u32> = Vec::new();
+                {
+                    let _lock = win32::lock_state_mutex();
+                    let mut state_entries = load_and_prune_state(runner_dir);
+                    let mut state_changed = false;
+
+                    for &pid in &preexisting {
+                        if let Some(ct) = win32::get_process_creation_time(pid) {
+                            if let Some(entry) = state_entries
+                                .iter_mut()
+                                .find(|e| e.pid == pid && e.created == ct)
+                            {
+                                if is_actively_closing(entry) {
+                                    active_closing_pids.push(pid);
+                                    continue;
+                                }
+                                // Closer died or released closingBy -> clear stale marker and reclaim!
+                                if entry.closing_by.is_some() {
+                                    entry.closing_by = None;
+                                }
+                                prune_dead_owners(&mut entry.owners);
+                                if has_other_live_owner(entry, my_pid, my_created) {
+                                    shared_with_active_runner = true;
+                                }
+                                add_owner(&mut entry.owners, my_pid, my_created);
+                                state_changed = true;
+                                reclaimed.push((pid, ct));
                             }
-                            prune_dead_owners(&mut entry.owners);
-                            if has_other_live_owner(entry, my_pid, my_created) {
-                                shared_with_active_runner = true;
-                            }
-                            add_owner(&mut entry.owners, my_pid, my_created);
-                            state_changed = true;
-                            reclaimed.push((pid, ct));
                         }
                     }
+
+                    if state_changed {
+                        save_state(runner_dir, &state_entries, logger);
+                    }
                 }
 
-                if state_changed {
-                    save_state(runner_dir, &state_entries, logger);
+                if !reclaimed.is_empty() || active_closing_pids.is_empty() {
+                    break;
                 }
+
+                if !logged_closing_wait {
+                    logger.log(&format!(
+                        "Companion '{}' (pids={active_closing_pids:?}) is currently being closed by another runner; waiting for exit or release.",
+                        app.name
+                    ));
+                    logged_closing_wait = true;
+                }
+
+                if Instant::now() >= wait_deadline {
+                    logger.log(&format!(
+                        "Timed out waiting for companion '{}' close to finish.",
+                        app.name
+                    ));
+                    break;
+                }
+
+                thread::sleep(Duration::from_millis(300));
             }
 
-            if !closing_wait_pids.is_empty() && reclaimed.is_empty() {
-                logger.log(&format!(
-                    "Companion '{}' (pids={:?}) is currently closing from a previous game; waiting up to 12s before launching fresh.",
-                    app.name,
-                    closing_wait_pids.iter().map(|(p, _)| *p).collect::<Vec<_>>()
-                ));
-                let wait_deadline = Instant::now() + Duration::from_secs(12);
-                while Instant::now() < wait_deadline {
-                    if !closing_wait_pids
-                        .iter()
-                        .any(|&(p, ct)| is_pid_same_instance(p, ct))
-                    {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(200));
-                }
-                for (p, ct) in closing_wait_pids {
-                    if !is_pid_same_instance(p, ct) {
-                        preexisting.remove(&p);
-                    }
-                }
-                // If all closing PIDs exited and nothing else is running, fall through to launch fresh!
-                if preexisting.is_empty() {
-                    // Proceed directly to launch below
-                } else {
-                    logger.log(&format!(
-                        "Skipping companion '{}' (track='{}'): still running after waiting for previous close.",
-                        app.name, track_exe_name
-                    ));
-                    skipped_running.insert(app.name.clone());
-                    continue;
-                }
-            } else if !reclaimed.is_empty() {
+            if !reclaimed.is_empty() {
                 if shared_with_active_runner {
                     logger.log(&format!(
                         "Shared active companion '{}' with another running game (pids={:?}, track='{}', close_on_exit={}, force_terminate={}).",
@@ -808,7 +813,9 @@ fn launch_companions(
                     force_terminate: app.force_terminate,
                 });
                 continue;
-            } else {
+            }
+
+            if !preexisting.is_empty() {
                 logger.log(&format!(
                     "Skipping companion '{}' (track='{}'): already running (user-started).",
                     app.name, track_exe_name
@@ -816,6 +823,7 @@ fn launch_companions(
                 skipped_running.insert(app.name.clone());
                 continue;
             }
+            // All closing PIDs exited -> fall through to launch fresh!
         }
 
         let working_dir = if !app.working_directory.trim().is_empty()
@@ -1163,15 +1171,19 @@ fn close_launched_companions(
         return;
     }
 
-    // Mark all PIDs we are about to close as `closing: true` in runner_state.json so any game
-    // launched during the graceful wait knows to wait for them to finish closing before launching fresh.
+    // Mark all PIDs we are about to close with `closingBy: {my_pid, my_created}` in runner_state.json
+    // so another runner knows we are actively closing them (and ignores stale marks if we crash).
     {
         let _lock = win32::lock_state_mutex();
         let mut s = load_and_prune_state(runner_dir);
         let mut changed = false;
+        let closer = OwnerRef {
+            pid: my_pid,
+            created: my_created,
+        };
         for entry in &mut s {
-            if all_wm_close_pids.contains(&entry.pid) && !entry.closing {
-                entry.closing = true;
+            if all_wm_close_pids.contains(&entry.pid) && entry.closing_by.as_ref() != Some(&closer) {
+                entry.closing_by = Some(closer.clone());
                 changed = true;
             }
         }
@@ -1378,8 +1390,11 @@ fn close_launched_companions(
             e.owners
                 .retain(|o| !(o.pid == my_pid && o.created == my_created));
             prune_dead_owners(&mut e.owners);
-            if all_wm_close_pids.contains(&e.pid) {
-                e.closing = false;
+            if e.closing_by
+                .as_ref()
+                .is_some_and(|c| c.pid == my_pid && c.created == my_created)
+            {
+                e.closing_by = None;
             }
         }
         for (pid, exe) in surviving_for_state {
@@ -1424,6 +1439,13 @@ fn has_other_live_owner(entry: &StateEntry, my_pid: u32, my_created: u64) -> boo
     entry.owners.iter().any(|o| {
         !(o.pid == my_pid && o.created == my_created) && is_pid_same_instance(o.pid, o.created)
     })
+}
+
+fn is_actively_closing(entry: &StateEntry) -> bool {
+    entry
+        .closing_by
+        .as_ref()
+        .is_some_and(|c| is_pid_same_instance(c.pid, c.created))
 }
 
 fn state_file_path(runner_dir: &Path) -> PathBuf {
@@ -1482,10 +1504,25 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                 add_owner(&mut owners, opid, ocreated);
             }
 
-            let closing = obj
-                .get("closing")
-                .and_then(json::JsonValue::as_bool)
-                .unwrap_or(false);
+            let closing_by = obj
+                .get("closingBy")
+                .and_then(json::JsonValue::as_object)
+                .and_then(|cobj| {
+                    let cpid = cobj.get("pid").and_then(json::JsonValue::as_u64).unwrap_or(0) as u32;
+                    let ccreated = cobj
+                        .get("created")
+                        .and_then(json::JsonValue::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if cpid != 0 && ccreated != 0 {
+                        Some(OwnerRef {
+                            pid: cpid,
+                            created: ccreated,
+                        })
+                    } else {
+                        None
+                    }
+                });
 
             if pid != 0 && created != 0 {
                 entries.push(StateEntry {
@@ -1493,7 +1530,7 @@ fn parse_state_json(raw: &str) -> Vec<StateEntry> {
                     created,
                     exe,
                     owners,
-                    closing,
+                    closing_by,
                 });
             }
         }
@@ -1505,12 +1542,17 @@ fn serialize_state_json(entries: &[StateEntry]) -> String {
     let mut out = String::from("[\n");
     for (i, e) in entries.iter().enumerate() {
         out.push_str(&format!(
-            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"closing\": {}, \"owners\": [",
+            "  {{\"pid\": {}, \"created\": \"{}\", \"exe\": {}, \"closingBy\": ",
             e.pid,
             e.created,
-            escape_json_str(&e.exe),
-            if e.closing { "true" } else { "false" }
+            escape_json_str(&e.exe)
         ));
+        if let Some(ref c) = e.closing_by {
+            out.push_str(&format!("{{\"pid\": {}, \"created\": \"{}\"}}", c.pid, c.created));
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(", \"owners\": [");
         for (j, o) in e.owners.iter().enumerate() {
             if j > 0 {
                 out.push_str(", ");
@@ -1540,7 +1582,7 @@ fn record_state_entry(
         .find(|e| e.pid == pid && e.created == created)
     {
         add_owner(&mut existing.owners, owner_pid, owner_created);
-        existing.closing = false;
+        existing.closing_by = None;
     } else {
         let mut owners = Vec::new();
         add_owner(&mut owners, owner_pid, owner_created);
@@ -1549,7 +1591,7 @@ fn record_state_entry(
             created,
             exe: exe.to_string(),
             owners,
-            closing: false,
+            closing_by: None,
         });
     }
 }
@@ -1807,7 +1849,10 @@ mod tests {
             pid: 4242,
             created: 134_112_345_678_901_234,
             exe: "Theoros.exe".to_string(),
-            closing: true,
+            closing_by: Some(OwnerRef {
+                pid: 9001,
+                created: 134_112_345_678_000_001,
+            }),
             owners: vec![
                 OwnerRef {
                     pid: 9001,
